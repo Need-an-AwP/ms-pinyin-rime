@@ -24,8 +24,8 @@
      - `+0x50` (`uint32_t`)：按键状态
 
 2. **编辑缓冲区陷阱（`EditBufferClientTSF3`）**
-   - 符号表中的 `EditBufferClientTSF3::InsertText` 与 `GetCompositionText`、`GetAppCompositionExtent` 等多个方法共享同一 RVA（`0xE8160`），均为被编译器 ICF 合并的空桩（Stub）。
-   - 真正有独立实现的方法是：`SetEditBuffer`、`RefreshComposition`、`_StartComposition`、`_UpdateText`、`_CompleteComposition`、`InsertChar(unsigned short)`。
+   - 符号表中的 `InsertText` 与 `InsertChar` 均返回 `E_NOTIMPL`（`0x80004001`）。
+   - 真正执行 TSF3 预编辑与上屏的是三步组合：`_StartComposition()` → `_UpdateText(text, composing)` → `_CompleteComposition(0)`。
 
 3. **原生候选窗接口（`CandidateClient` / `CandidateList` / `CandidateItem`）**
    - `CandidateList` 与 `CandidateItem` 虽为双接口 WRL 对象，但 `Clear`、`AddItem`、`GetCount`、`GetItem`、`SetDisplayString`、`GetDisplayStringRef` 全部位于主接口（`this` 偏移 `0`），可直接传入 `ICandidateList*` / `ICandidateItem*` 调用。
@@ -40,5 +40,5 @@
 3. 打开 Windhawk 的 **Log output**，确认 `[Init]` 日志中各符号均为 `1`（成功绑定）。
 4. 分三步在 Windhawk Mod **Settings** 中实时切换验证（无需重启 `ctfmon.exe`）：
    - **第一步（默认）**：直接用微软拼音打字，观察 `[Key]`、`[Edit]`、`[Cand]` 日志，确认完整调用链。
-   - **第二步（开启 `interceptTestKey`）**：按下 `F8`（或将 `testVirtualKey` 改为 `90` 即 `Z` 键），确认按键被彻底吞掉不进入编辑器；再开启 `insertCharOnIntercept`，验证能否直接上屏 `'测'`。
-   - **第三步（开启 `overrideCandidates`）**：随便输入拼音，观察 Win11 原生候选框是否直接显示 `1. Rime测试1  2. Rime测试2  3. Rime测试3`。
+   - **第二步（开启 `interceptTestKey`）**：在微软拼音下按任意键，确认按键被彻底吞掉不进入编辑器；再开启 `insertCharOnIntercept`，验证能否直接上屏 `'测'`。
+   - **第三步（关闭 `interceptTestKey`，开启 `overrideCandidates`）**：随便输入拼音，Win11 原生候选框会按原生数量显示 `Rime测试1` ~ `Rime测试N`；按**空格**上屏 `Rime测试1`，按数字键 **`1`~`9`** 上屏对应的 `Rime测试i`（直接原地替换预编辑串并完成上屏）。

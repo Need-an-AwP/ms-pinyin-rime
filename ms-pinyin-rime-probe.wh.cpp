@@ -14,8 +14,8 @@
 
 本 Mod 仅注入系统输入服务进程 `ctfmon.exe`（`InputService.dll`），用于验证“借壳微软拼音接入 Rime”的三个核心前提：
 1. **全链路观测（默认开启，零侵入）**：记录 `InputMethodHostTSF3::OnKeyDown/OnKeyUp`、`ToStringKeyEvent`、`InputMethodPinyin::ProcessStringKey`、`VKeyHandlerPinyin::HandleStringKey`、`EditBufferClientTSF3`、`CandidateClient::SubmitCandidateList/Hide/HandleEvent` 的真实触发顺序、按键字段与候选词内容。
-2. **按键截停验证（设置中可选开启）**：在 `InputMethodHostTSF3::OnKeyDown/OnKeyUp` 中针对指定测试键（默认 `F8` = `0x77`）调用 `ICoreTextKeyEventArgs::put_Handled(1)` 并直接返回 `S_OK`，验证按键是否被彻底吞掉而不泄漏给宿主应用；可选同时调用 `EditBufferClientTSF3::InsertChar` 验证直接上屏。
-3. **原生候选窗覆盖验证（设置中可选开启）**：在 `CandidateClient::SubmitCandidateList` 中清空微软拼音原生候选词，注入自定义 `CandidateItem`（`Rime测试1` / `Rime测试2` / `Rime测试3`），验证 Win11 原生 Fluent 候选窗是否直接渲染自定义候选。
+2. **按键截停验证（设置中可选开启）**：开启 `interceptTestKey` 后，在 `InputMethodHostTSF3::OnKeyDown/OnKeyUp` 中直接对所有按键调用 `ICoreTextKeyEventArgs::put_Handled(1)` 并返回 `S_OK`（不调用原函数），验证按键是否被彻底吞掉而不泄漏给宿主应用；可选同时调用 `EditBufferClientTSF3::InsertChar` 验证直接上屏。
+3. **原生候选窗覆盖 + 选词上屏验证（设置中可选开启）**：在 `CandidateClient::SubmitCandidateList` 中按原生候选数量 `N` 将全部候选替换为 `Rime测试1` ~ `Rime测试N`；按下空格或数字键 `1`~`9` 时截停选词按键，直接通过 `_UpdateText` + `_CompleteComposition` 将对应的 `Rime测试i` 上屏。
 
 ## 使用步骤
 1. 在 Windhawk 中新建 Mod，将本文件完整粘贴并编译。
@@ -37,17 +37,14 @@
   $name: 记录编辑缓冲区与焦点日志
   $description: 记录 OnFocusEntered/Removed、SetEditBuffer、_StartComposition、_CompleteComposition、RefreshComposition、InsertChar
 - interceptTestKey: false
-  $name: 开启测试键截停验证
-  $description: 在 OnKeyDown/OnKeyUp 中拦截下方指定的虚拟键码（put_Handled=1 且不调用原函数），验证是否彻底吞掉按键
-- testVirtualKey: 119
-  $name: 测试截停的虚拟键码 (十进制)
-  $description: 默认 119 (0x77 = F8)。也可设为 90 (0x5A = Z) 或 65 (0x41 = A) 做字母键拦截测试
+  $name: 开启全按键截停验证
+  $description: 开启后在 OnKeyDown/OnKeyUp 中直接吞掉所有按键（put_Handled=1 且不调用原函数），验证是否彻底拦截输入
 - insertCharOnIntercept: false
-  $name: 截停测试键时尝试上屏字符
-  $description: 开启后，在截停测试键时调用 EditBufferClientTSF3::InsertChar(L'测') 验证直接上屏通道
+  $name: 截停按键时尝试上屏字符
+  $description: 开启后，在截停按键时通过 _StartComposition + _UpdateText(L"测") + _CompleteComposition 验证直接上屏通道
 - overrideCandidates: false
-  $name: 开启原生候选窗覆盖验证
-  $description: 在 SubmitCandidateList 中清空原生候选词并替换为自定义测试候选（Rime测试1/2/3）
+  $name: 开启原生候选窗覆盖与上屏验证
+  $description: 按原生候选数量替换为 Rime测试1..N，按空格或 1-9 直接将对应的 Rime测试i 上屏
 */
 // ==/WindhawkModSettings==
 
@@ -85,7 +82,6 @@ struct ModSettings {
     std::atomic<bool> logCandidates{true};
     std::atomic<bool> logEditBuffer{true};
     std::atomic<bool> interceptTestKey{false};
-    std::atomic<int> testVirtualKey{VK_F8};
     std::atomic<bool> insertCharOnIntercept{false};
     std::atomic<bool> overrideCandidates{false};
 };
@@ -97,16 +93,14 @@ void LoadSettings() {
     g_settings.logCandidates.store(Wh_GetIntSetting(L"logCandidates") != 0, std::memory_order_relaxed);
     g_settings.logEditBuffer.store(Wh_GetIntSetting(L"logEditBuffer") != 0, std::memory_order_relaxed);
     g_settings.interceptTestKey.store(Wh_GetIntSetting(L"interceptTestKey") != 0, std::memory_order_relaxed);
-    g_settings.testVirtualKey.store(Wh_GetIntSetting(L"testVirtualKey"), std::memory_order_relaxed);
     g_settings.insertCharOnIntercept.store(Wh_GetIntSetting(L"insertCharOnIntercept") != 0, std::memory_order_relaxed);
     g_settings.overrideCandidates.store(Wh_GetIntSetting(L"overrideCandidates") != 0, std::memory_order_relaxed);
 
-    Wh_Log(L"[Settings] logKeys=%d logCand=%d logEdit=%d intercept=%d testVK=0x%X insertChar=%d overrideCand=%d",
+    Wh_Log(L"[Settings] logKeys=%d logCand=%d logEdit=%d interceptAll=%d insertChar=%d overrideCand=%d",
            g_settings.logKeys.load() ? 1 : 0,
            g_settings.logCandidates.load() ? 1 : 0,
            g_settings.logEditBuffer.load() ? 1 : 0,
            g_settings.interceptTestKey.load() ? 1 : 0,
-           g_settings.testVirtualKey.load(),
            g_settings.insertCharOnIntercept.load() ? 1 : 0,
            g_settings.overrideCandidates.load() ? 1 : 0);
 }
@@ -118,6 +112,11 @@ void LoadSettings() {
 SRWLOCK g_initLock = SRWLOCK_INIT;
 std::atomic<bool> g_inputServiceHooked{false};
 std::atomic<void*> g_activeEditBufferClient{nullptr};
+std::atomic<void*> g_activeInputMethodPinyin{nullptr};
+std::atomic<void*> g_activeCandidateClient{nullptr};
+std::atomic<unsigned int> g_activeCandListType{0};
+std::atomic<unsigned int> g_activeCandCount{0};
+std::atomic<uint32_t> g_swallowedSelectVk{0};
 
 using WindowsGetStringRawBuffer_t = PCWSTR(WINAPI*)(void* hstring, UINT32* length);
 using WindowsDeleteString_t = HRESULT(WINAPI*)(void* hstring);
@@ -324,6 +323,96 @@ CandList_GetItem_t CandList_GetItem = nullptr;
 using EditBuf_InsertChar_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned short ch);
 EditBuf_InsertChar_t EditBuf_InsertChar_Original = nullptr;
 
+using EditBuf_StartComposition_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+EditBuf_StartComposition_t EditBuf_StartComposition_Original = nullptr;
+
+using EditBuf_CompleteComposition_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA int options);
+EditBuf_CompleteComposition_t EditBuf_CompleteComposition_Original = nullptr;
+
+using EditBuf_UpdateText_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA const void* pPreedit, const void* pComposing);
+EditBuf_UpdateText_t EditBuf_UpdateText_Original = nullptr;
+
+// MSVC x64 std::wstring ABI (32 bytes, read-only view for _UpdateText)
+struct MsvcWStringView {
+    union {
+        wchar_t buf[8];
+        const wchar_t* ptr;
+    };
+    uint64_t size;
+    uint64_t cap;
+};
+
+MsvcWStringView MakeMsvcWStringView(const wchar_t* text) {
+    MsvcWStringView s{};
+    size_t len = text ? wcslen(text) : 0;
+    s.size = static_cast<uint64_t>(len);
+    if (len < 8) {
+        if (len > 0) {
+            wmemcpy(s.buf, text, len);
+        }
+        s.buf[len] = L'\0';
+        s.cap = 7;
+    } else {
+        s.ptr = text;
+        s.cap = static_cast<uint64_t>(len);
+    }
+    return s;
+}
+
+void CommitTextViaEditBuffer(void* pEditBuf, const wchar_t* text) {
+    if (!pEditBuf ||
+        !EditBuf_StartComposition_Original ||
+        !EditBuf_UpdateText_Original ||
+        !EditBuf_CompleteComposition_Original) {
+        Wh_Log(L"[INTERCEPT][Commit] skipped (pEditBuf=%p start=%d update=%d complete=%d)",
+               pEditBuf,
+               EditBuf_StartComposition_Original != nullptr,
+               EditBuf_UpdateText_Original != nullptr,
+               EditBuf_CompleteComposition_Original != nullptr);
+        return;
+    }
+#ifdef _WIN64
+    // Safety guard: _StartComposition requires [pEditBuf + 0x10] (ICoreTextEditBuffer*) != nullptr
+    const auto* base = reinterpret_cast<const uint8_t*>(pEditBuf);
+    void* pCoreEditBuf = *reinterpret_cast<void* const*>(base + 0x10);
+    if (!pCoreEditBuf) {
+        Wh_Log(L"[INTERCEPT][Commit] skipped (ICoreTextEditBuffer at +0x10 is null)");
+        return;
+    }
+
+    // If a composition is already active ([pEditBuf + 0x18] != nullptr), replace it in-place;
+    // otherwise start a new composition first.
+    void* pCoreComp = *reinterpret_cast<void* const*>(base + 0x18);
+    bool reusedComp = (pCoreComp != nullptr);
+    HRESULT hrStart = S_OK;
+    if (!reusedComp) {
+        hrStart = EditBuf_StartComposition_Original(pEditBuf);
+    }
+
+    HRESULT hrUpdate = E_FAIL;
+    HRESULT hrComplete = E_FAIL;
+    if (SUCCEEDED(hrStart)) {
+        MsvcWStringView sText = MakeMsvcWStringView(text);
+        MsvcWStringView sEmpty = MakeMsvcWStringView(L"");
+        hrUpdate = EditBuf_UpdateText_Original(pEditBuf, &sText, &sEmpty);
+        hrComplete = EditBuf_CompleteComposition_Original(pEditBuf, 0);
+    }
+    Wh_Log(L"[INTERCEPT][Commit] pEditBuf=%p text='%s' reusedComp=%d start=0x%08lX update=0x%08lX complete=0x%08lX",
+           pEditBuf,
+           text ? text : L"",
+           reusedComp ? 1 : 0,
+           static_cast<unsigned long>(hrStart),
+           static_cast<unsigned long>(hrUpdate),
+           static_cast<unsigned long>(hrComplete));
+#endif
+}
+
+using CandClient_Hide_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned int listType);
+CandClient_Hide_t CandClient_Hide_Original = nullptr;
+
+using ImPinyin_NotifyCompositionFinalized_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+ImPinyin_NotifyCompositionFinalized_t ImPinyin_NotifyCompositionFinalized = nullptr;
+
 // -----------------------------------------------------------------------------
 // 1. Key Pipeline Hooks
 // -----------------------------------------------------------------------------
@@ -334,9 +423,7 @@ Host_OnKeyDown_t Host_OnKeyDown_Original = nullptr;
 HRESULT WH_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs) {
     CoreKeyInfo before = ReadCoreTextKeyEventArgs(pKeyEventArgs);
 
-    if (g_settings.interceptTestKey.load(std::memory_order_relaxed) &&
-        before.valid &&
-        static_cast<int>(before.virtualKey) == g_settings.testVirtualKey.load(std::memory_order_relaxed)) {
+    if (g_settings.interceptTestKey.load(std::memory_order_relaxed)) {
         bool putOk = SetCoreTextKeyEventHandled(pKeyEventArgs, true);
         Wh_Log(L"[INTERCEPT][OnKeyDown] SWALLOWED VK=0x%02X text='%s' put_Handled(1)=%d",
                before.virtualKey,
@@ -345,24 +432,72 @@ HRESULT WH_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* pK
 
         if (g_settings.insertCharOnIntercept.load(std::memory_order_relaxed)) {
             void* pEditBuf = g_activeEditBufferClient.load(std::memory_order_acquire);
-            if (pEditBuf && EditBuf_InsertChar_Original) {
-                HRESULT hrIns = EditBuf_InsertChar_Original(
-#ifdef _WIN64
-                    pEditBuf,
-#else
-                    pEditBuf, nullptr,
-#endif
-                    L'测');
-                Wh_Log(L"[INTERCEPT][InsertChar] pEditBuf=%p InsertChar(L'测') hr=0x%08lX",
-                       pEditBuf,
-                       static_cast<unsigned long>(hrIns));
-            } else {
-                Wh_Log(L"[INTERCEPT][InsertChar] skipped (pEditBuf=%p, fn=%d)",
-                       pEditBuf,
-                       EditBuf_InsertChar_Original != nullptr);
-            }
+            CommitTextViaEditBuffer(pEditBuf, L"测");
         }
         return S_OK;
+    }
+
+    // When overrideCandidates is active and custom candidates are visible,
+    // intercept Space (candidate #1) and digits 1..9 (candidate #1..#9) to commit "Rime测试i".
+    if (g_settings.overrideCandidates.load(std::memory_order_relaxed) && before.valid) {
+        unsigned int activeCount = g_activeCandCount.load(std::memory_order_acquire);
+        bool noModifiers =
+            (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
+            (GetKeyState(VK_MENU) & 0x8000) == 0 &&
+            (GetKeyState(VK_SHIFT) & 0x8000) == 0;
+        if (activeCount > 0 && noModifiers) {
+            unsigned int pickIndex = 0;
+            if (before.virtualKey == VK_SPACE) {
+                pickIndex = 1;
+            } else if (before.virtualKey >= '1' && before.virtualKey <= '9') {
+                unsigned int digit = before.virtualKey - '0';
+                if (digit <= activeCount) {
+                    pickIndex = digit;
+                }
+            }
+
+            if (pickIndex > 0) {
+                SetCoreTextKeyEventHandled(pKeyEventArgs, true);
+                g_swallowedSelectVk.store(before.virtualKey, std::memory_order_release);
+
+                std::wstring chosen = L"Rime测试" + std::to_wstring(pickIndex);
+                void* pEditBuf = g_activeEditBufferClient.load(std::memory_order_acquire);
+                CommitTextViaEditBuffer(pEditBuf, chosen.c_str());
+
+                void* pImPinyin = g_activeInputMethodPinyin.load(std::memory_order_acquire);
+                if (pImPinyin && ImPinyin_NotifyCompositionFinalized) {
+                    HRESULT hrFin = ImPinyin_NotifyCompositionFinalized(
+#ifdef _WIN64
+                        pImPinyin
+#else
+                        pImPinyin, nullptr
+#endif
+                    );
+                    Wh_Log(L"[OVERRIDE][Finalize] pImPinyin=%p NotifyCompositionFinalized hr=0x%08lX",
+                           pImPinyin,
+                           static_cast<unsigned long>(hrFin));
+                }
+
+                void* pCandClient = g_activeCandidateClient.load(std::memory_order_acquire);
+                unsigned int listType = g_activeCandListType.load(std::memory_order_acquire);
+                g_activeCandCount.store(0, std::memory_order_release);
+                if (pCandClient && CandClient_Hide_Original) {
+                    CandClient_Hide_Original(
+#ifdef _WIN64
+                        pCandClient,
+#else
+                        pCandClient, nullptr,
+#endif
+                        listType);
+                }
+
+                Wh_Log(L"[OVERRIDE][Select] VK=0x%02X -> committed '%s' (activeCount=%u)",
+                       before.virtualKey,
+                       chosen.c_str(),
+                       activeCount);
+                return S_OK;
+            }
+        }
     }
 
     HRESULT hr = Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
@@ -388,14 +523,20 @@ Host_OnKeyUp_t Host_OnKeyUp_Original = nullptr;
 HRESULT WH_THISCALL Host_OnKeyUp_Hook(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs) {
     CoreKeyInfo before = ReadCoreTextKeyEventArgs(pKeyEventArgs);
 
-    if (g_settings.interceptTestKey.load(std::memory_order_relaxed) &&
-        before.valid &&
-        static_cast<int>(before.virtualKey) == g_settings.testVirtualKey.load(std::memory_order_relaxed)) {
+    if (g_settings.interceptTestKey.load(std::memory_order_relaxed)) {
         bool putOk = SetCoreTextKeyEventHandled(pKeyEventArgs, true);
         Wh_Log(L"[INTERCEPT][OnKeyUp] SWALLOWED VK=0x%02X put_Handled(1)=%d",
                before.virtualKey,
                putOk ? 1 : 0);
         return S_OK;
+    }
+
+    if (before.valid && before.virtualKey != 0) {
+        uint32_t expected = before.virtualKey;
+        if (g_swallowedSelectVk.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
+            SetCoreTextKeyEventHandled(pKeyEventArgs, true);
+            return S_OK;
+        }
     }
 
     HRESULT hr = Host_OnKeyUp_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
@@ -435,6 +576,7 @@ using ImPinyin_ProcessStringKey_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA const 
 ImPinyin_ProcessStringKey_t ImPinyin_ProcessStringKey_Original = nullptr;
 
 HRESULT WH_THISCALL ImPinyin_ProcessStringKey_Hook(THIS_DECL_COMMA const void* pStrKeyEvt) {
+    g_activeInputMethodPinyin.store(pThis, std::memory_order_release);
     HRESULT hr = ImPinyin_ProcessStringKey_Original(THIS_PASS_COMMA pStrKeyEvt);
     if (g_settings.logKeys.load(std::memory_order_relaxed)) {
         StringKeyEventSummary s = ReadStringKeyEvent(pStrKeyEvt);
@@ -486,6 +628,9 @@ Host_OnFocusRemoved_t Host_OnFocusRemoved_Original = nullptr;
 
 HRESULT WH_THISCALL Host_OnFocusRemoved_Hook(THIS_DECL_COMMA void* pContext, void* pArgs) {
     g_activeEditBufferClient.store(nullptr, std::memory_order_release);
+    g_activeInputMethodPinyin.store(nullptr, std::memory_order_release);
+    g_activeCandCount.store(0, std::memory_order_release);
+    g_swallowedSelectVk.store(0, std::memory_order_release);
     HRESULT hr = Host_OnFocusRemoved_Original(THIS_PASS_COMMA pContext, pArgs);
     if (g_settings.logEditBuffer.load(std::memory_order_relaxed)) {
         Wh_Log(L"[Focus] OnFocusRemoved host=%p ctx=%p hr=0x%08lX",
@@ -507,9 +652,6 @@ HRESULT WH_THISCALL EditBuf_SetEditBuffer_Hook(THIS_DECL_COMMA void* pEditBuf) {
     return hr;
 }
 
-using EditBuf_StartComposition_t = HRESULT(WH_THISCALL*)(THIS_DECL);
-EditBuf_StartComposition_t EditBuf_StartComposition_Original = nullptr;
-
 HRESULT WH_THISCALL EditBuf_StartComposition_Hook(THIS_DECL) {
     HRESULT hr = EditBuf_StartComposition_Original(THIS_PASS);
     if (g_settings.logEditBuffer.load(std::memory_order_relaxed)) {
@@ -518,9 +660,6 @@ HRESULT WH_THISCALL EditBuf_StartComposition_Hook(THIS_DECL) {
     }
     return hr;
 }
-
-using EditBuf_CompleteComposition_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA int options);
-EditBuf_CompleteComposition_t EditBuf_CompleteComposition_Original = nullptr;
 
 HRESULT WH_THISCALL EditBuf_CompleteComposition_Hook(THIS_DECL_COMMA int options) {
     HRESULT hr = EditBuf_CompleteComposition_Original(THIS_PASS_COMMA options);
@@ -626,60 +765,72 @@ HRESULT WH_THISCALL CandClient_SubmitCandidateList_Hook(
 
     if (g_settings.overrideCandidates.load(std::memory_order_relaxed) &&
         pCandList &&
+        CandList_GetCount &&
         CandList_Clear &&
         CandItem_Create &&
         CandItem_SetDisplayString &&
         CandList_AddItem) {
-        HRESULT hrClear = CandList_Clear(
+        unsigned int nativeCount = 0;
+        HRESULT hrCnt = CandList_GetCount(
 #ifdef _WIN64
-            pCandList
+            pCandList,
 #else
-            pCandList, nullptr
+            pCandList, nullptr,
 #endif
-        );
-        if (SUCCEEDED(hrClear)) {
-            static constexpr const wchar_t* kTestCandidates[] = {
-                L"Rime测试1",
-                L"Rime测试2",
-                L"Rime测试3",
-            };
-            int added = 0;
-            for (const wchar_t* text : kTestCandidates) {
-                void* pNewItem = nullptr;
-                if (SUCCEEDED(CandItem_Create(&pNewItem)) && pNewItem) {
-                    if (SUCCEEDED(CandItem_SetDisplayString(
+            &nativeCount);
+
+        if (SUCCEEDED(hrCnt) && nativeCount > 0) {
+            HRESULT hrClear = CandList_Clear(
 #ifdef _WIN64
-                            pNewItem,
+                pCandList
 #else
-                            pNewItem, nullptr,
+                pCandList, nullptr
 #endif
-                            text)) &&
-                        SUCCEEDED(CandList_AddItem(
+            );
+            if (SUCCEEDED(hrClear)) {
+                unsigned int added = 0;
+                for (unsigned int i = 1; i <= nativeCount; ++i) {
+                    void* pNewItem = nullptr;
+                    if (SUCCEEDED(CandItem_Create(&pNewItem)) && pNewItem) {
+                        std::wstring label = L"Rime测试" + std::to_wstring(i);
+                        if (SUCCEEDED(CandItem_SetDisplayString(
 #ifdef _WIN64
-                            pCandList,
+                                pNewItem,
 #else
-                            pCandList, nullptr,
+                                pNewItem, nullptr,
 #endif
-                            pNewItem))) {
-                        ++added;
+                                label.c_str())) &&
+                            SUCCEEDED(CandList_AddItem(
+#ifdef _WIN64
+                                pCandList,
+#else
+                                pCandList, nullptr,
+#endif
+                                pNewItem))) {
+                            ++added;
+                        }
+                        ComRelease(pNewItem);
                     }
-                    ComRelease(pNewItem);
                 }
+                g_activeCandidateClient.store(pThis, std::memory_order_release);
+                g_activeCandListType.store(listType, std::memory_order_release);
+                g_activeCandCount.store(added, std::memory_order_release);
+                Wh_Log(L"[OVERRIDE][Submit] Replaced %u native candidates with %u custom items (Rime测试1..%u)",
+                       nativeCount, added, added);
+            } else {
+                Wh_Log(L"[OVERRIDE][Submit] CandidateList::Clear failed hr=0x%08lX",
+                       static_cast<unsigned long>(hrClear));
             }
-            Wh_Log(L"[OVERRIDE][Submit] Replaced native candidates with %d custom items", added);
         } else {
-            Wh_Log(L"[OVERRIDE][Submit] CandidateList::Clear failed hr=0x%08lX",
-                   static_cast<unsigned long>(hrClear));
+            g_activeCandCount.store(0, std::memory_order_release);
         }
     }
 
     return CandClient_SubmitCandidateList_Original(THIS_PASS_COMMA pCandList, listType, pHandler);
 }
 
-using CandClient_Hide_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned int listType);
-CandClient_Hide_t CandClient_Hide_Original = nullptr;
-
 HRESULT WH_THISCALL CandClient_Hide_Hook(THIS_DECL_COMMA unsigned int listType) {
+    g_activeCandCount.store(0, std::memory_order_release);
     HRESULT hr = CandClient_Hide_Original(THIS_PASS_COMMA listType);
     if (g_settings.logCandidates.load(std::memory_order_relaxed)) {
         Wh_Log(L"[Cand][Hide] client=%p type=%u hr=0x%08lX",
@@ -751,6 +902,14 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
         },
         {
             {
+                LR"(public: virtual long __cdecl ChxIME::InputMethodPinyin::NotifyCompositionFinalized(void))",
+            },
+            &ImPinyin_NotifyCompositionFinalized,
+            static_cast<ImPinyin_NotifyCompositionFinalized_t>(nullptr),
+            true,
+        },
+        {
+            {
                 LR"(public: virtual long __cdecl ChxIME::VKeyHandlerPinyin::HandleStringKey(struct ChxIME::STRING_KEY_EVENT const *,bool *,bool *))",
             },
             &VKeyPinyin_HandleStringKey_Original,
@@ -797,6 +956,14 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &EditBuf_CompleteComposition_Original,
             EditBuf_CompleteComposition_Hook,
+            true,
+        },
+        {
+            {
+                LR"(private: long __cdecl ChxIME::EditBufferClientTSF3::_UpdateText(class std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > const &,class std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > const &))",
+            },
+            &EditBuf_UpdateText_Original,
+            static_cast<EditBuf_UpdateText_t>(nullptr),
             true,
         },
         {
@@ -908,17 +1075,19 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
     }
 
     Wh_Log(L"[Init] HookSymbols ok=%d", ok ? 1 : 0);
-    Wh_Log(L"[Init] Keys: OnKeyDown=%d OnKeyUp=%d ToStrEvt=%d ProcStrKey=%d VKeyPinyin=%d",
+    Wh_Log(L"[Init] Keys: OnKeyDown=%d OnKeyUp=%d ToStrEvt=%d ProcStrKey=%d NotifyFin=%d VKeyPinyin=%d",
            Host_OnKeyDown_Original != nullptr,
            Host_OnKeyUp_Original != nullptr,
            Host_ToStringKeyEvent_Original != nullptr,
            ImPinyin_ProcessStringKey_Original != nullptr,
+           ImPinyin_NotifyCompositionFinalized != nullptr,
            VKeyPinyin_HandleStringKey_Original != nullptr);
-    Wh_Log(L"[Init] Edit: FocusIn=%d FocusOut=%d SetBuf=%d StartComp=%d CompleteComp=%d RefreshComp=%d InsertChar=%d",
+    Wh_Log(L"[Init] Edit: FocusIn=%d FocusOut=%d SetBuf=%d StartComp=%d UpdateText=%d CompleteComp=%d RefreshComp=%d InsertChar=%d",
            Host_OnFocusEntered_Original != nullptr,
            Host_OnFocusRemoved_Original != nullptr,
            EditBuf_SetEditBuffer_Original != nullptr,
            EditBuf_StartComposition_Original != nullptr,
+           EditBuf_UpdateText_Original != nullptr,
            EditBuf_CompleteComposition_Original != nullptr,
            EditBuf_RefreshComposition_Original != nullptr,
            EditBuf_InsertChar_Original != nullptr);
