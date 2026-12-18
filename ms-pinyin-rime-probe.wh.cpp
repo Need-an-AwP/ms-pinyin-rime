@@ -16,6 +16,7 @@
 1. **全链路观测（默认开启，零侵入）**：记录 `InputMethodHostTSF3::OnKeyDown/OnKeyUp`、`ToStringKeyEvent`、`InputMethodPinyin::ProcessStringKey`、`VKeyHandlerPinyin::HandleStringKey`、`EditBufferClientTSF3`、`CandidateClient::SubmitCandidateList/Hide/HandleEvent` 的真实触发顺序、按键字段与候选词内容。
 2. **按键截停验证（设置中可选开启）**：开启 `interceptTestKey` 后，在 `InputMethodHostTSF3::OnKeyDown/OnKeyUp` 中直接对所有按键调用 `ICoreTextKeyEventArgs::put_Handled(1)` 并返回 `S_OK`（不调用原函数），验证按键是否被彻底吞掉而不泄漏给宿主应用；可选同时调用 `EditBufferClientTSF3::InsertChar` 验证直接上屏。
 3. **原生候选窗覆盖 + 选词上屏验证（设置中可选开启）**：在 `CandidateClient::SubmitCandidateList` 中按原生候选数量 `N` 将全部候选替换为 `Rime测试1` ~ `Rime测试N`；按下空格或数字键 `1`~`9` 时截停选词按键，直接通过 `_UpdateText` + `_CompleteComposition` 将对应的 `Rime测试i` 上屏。
+4. **完全绕过原生引擎验证（设置中可选开启 `standaloneBypass`）**：完全不调用微软拼音原 `OnKeyDown`/`OnKeyUp`，仅通过捕获的 `EditBufferClientTSF3*` 与 `CandidateClient*` 自主驱动预编辑（`_StartComposition`/`_UpdateText`/`_CompleteComposition`）与原生候选窗（`CandidateList::CreateCandidateList` + `SubmitCandidateList` + `Hide`）。支持 `a-z` 拼写、`Backspace`、`Esc`、`Enter`、空格及 `1`~`5` 选词上屏；非拼写键及快捷键直接 `put_Handled(0)` 放行给应用。
 
 ## 使用步骤
 1. 在 Windhawk 中新建 Mod，将本文件完整粘贴并编译。
@@ -45,6 +46,9 @@
 - overrideCandidates: false
   $name: 开启原生候选窗覆盖与上屏验证
   $description: 按原生候选数量替换为 Rime测试1..N，按空格或 1-9 直接将对应的 Rime测试i 上屏
+- standaloneBypass: false
+  $name: 开启完全绕过原生引擎测试
+  $description: 完全脱离微软拼音原生引擎（不调用原 OnKeyDown/OnKeyUp），自主驱动预编辑与原生候选窗（a-z 拼写、Backspace、Esc、Enter、空格/1-5 上屏）
 */
 // ==/WindhawkModSettings==
 
@@ -84,25 +88,46 @@ struct ModSettings {
     std::atomic<bool> interceptTestKey{false};
     std::atomic<bool> insertCharOnIntercept{false};
     std::atomic<bool> overrideCandidates{false};
+    std::atomic<bool> standaloneBypass{false};
 };
 
 ModSettings g_settings;
 
+SRWLOCK g_bypassLock = SRWLOCK_INIT;
+std::wstring g_bypassPreedit;
+bool g_bypassSwallowedVks[256] = {};
+
+void ResetBypassState() {
+    AcquireSRWLockExclusive(&g_bypassLock);
+    g_bypassPreedit.clear();
+    ZeroMemory(g_bypassSwallowedVks, sizeof(g_bypassSwallowedVks));
+    ReleaseSRWLockExclusive(&g_bypassLock);
+}
+
 void LoadSettings() {
+    bool prevBypass = g_settings.standaloneBypass.load(std::memory_order_relaxed);
+    bool nextBypass = Wh_GetIntSetting(L"standaloneBypass") != 0;
+
     g_settings.logKeys.store(Wh_GetIntSetting(L"logKeys") != 0, std::memory_order_relaxed);
     g_settings.logCandidates.store(Wh_GetIntSetting(L"logCandidates") != 0, std::memory_order_relaxed);
     g_settings.logEditBuffer.store(Wh_GetIntSetting(L"logEditBuffer") != 0, std::memory_order_relaxed);
     g_settings.interceptTestKey.store(Wh_GetIntSetting(L"interceptTestKey") != 0, std::memory_order_relaxed);
     g_settings.insertCharOnIntercept.store(Wh_GetIntSetting(L"insertCharOnIntercept") != 0, std::memory_order_relaxed);
     g_settings.overrideCandidates.store(Wh_GetIntSetting(L"overrideCandidates") != 0, std::memory_order_relaxed);
+    g_settings.standaloneBypass.store(nextBypass, std::memory_order_relaxed);
 
-    Wh_Log(L"[Settings] logKeys=%d logCand=%d logEdit=%d interceptAll=%d insertChar=%d overrideCand=%d",
+    if (prevBypass && !nextBypass) {
+        ResetBypassState();
+    }
+
+    Wh_Log(L"[Settings] logKeys=%d logCand=%d logEdit=%d interceptAll=%d insertChar=%d overrideCand=%d standaloneBypass=%d",
            g_settings.logKeys.load() ? 1 : 0,
            g_settings.logCandidates.load() ? 1 : 0,
            g_settings.logEditBuffer.load() ? 1 : 0,
            g_settings.interceptTestKey.load() ? 1 : 0,
            g_settings.insertCharOnIntercept.load() ? 1 : 0,
-           g_settings.overrideCandidates.load() ? 1 : 0);
+           g_settings.overrideCandidates.load() ? 1 : 0,
+           g_settings.standaloneBypass.load() ? 1 : 0);
 }
 
 // -----------------------------------------------------------------------------
@@ -308,6 +333,9 @@ CandItem_SetDisplayString_t CandItem_SetDisplayString = nullptr;
 using CandItem_GetDisplayStringRef_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA const wchar_t** ppszText);
 CandItem_GetDisplayStringRef_t CandItem_GetDisplayStringRef = nullptr;
 
+using CandList_Create_t = HRESULT(__cdecl*)(void** ppList);
+CandList_Create_t CandList_Create = nullptr;
+
 using CandList_AddItem_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pItem);
 CandList_AddItem_t CandList_AddItem = nullptr;
 
@@ -319,6 +347,9 @@ CandList_GetCount_t CandList_GetCount = nullptr;
 
 using CandList_GetItem_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned int index, void** ppItem);
 CandList_GetItem_t CandList_GetItem = nullptr;
+
+using CandList_SetCountPerPage_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned int countPerPage);
+CandList_SetCountPerPage_t CandList_SetCountPerPage = nullptr;
 
 using EditBuf_InsertChar_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned short ch);
 EditBuf_InsertChar_t EditBuf_InsertChar_Original = nullptr;
@@ -407,11 +438,451 @@ void CommitTextViaEditBuffer(void* pEditBuf, const wchar_t* text) {
 #endif
 }
 
+using CandClient_Initialize_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pWinClient);
+CandClient_Initialize_t CandClient_Initialize_Original = nullptr;
+
+using CandClient_Uninitialize_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+CandClient_Uninitialize_t CandClient_Uninitialize_Original = nullptr;
+
+using CandClient_SubmitCandidateList_t =
+    HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pCandList, unsigned int listType, void* pHandler);
+CandClient_SubmitCandidateList_t CandClient_SubmitCandidateList_Original = nullptr;
+
 using CandClient_Hide_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned int listType);
 CandClient_Hide_t CandClient_Hide_Original = nullptr;
 
+using CandClient_HideAll_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+CandClient_HideAll_t CandClient_HideAll_Original = nullptr;
+
 using ImPinyin_NotifyCompositionFinalized_t = HRESULT(WH_THISCALL*)(THIS_DECL);
 ImPinyin_NotifyCompositionFinalized_t ImPinyin_NotifyCompositionFinalized = nullptr;
+
+// Minimal static ICandidateUIHandler2 COM stub for standalone bypass mode.
+// Avoids any dependency on MS Pinyin's native CandidateHandlerConversionPinyin.
+struct DummyCandidateUIHandler2 {
+    void** vtbl;
+};
+
+constexpr GUID kIidIUnknown = {
+    0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+
+HRESULT STDMETHODCALLTYPE DummyHandler_QueryInterface(void* pThis, const GUID& riid, void** ppv) {
+    if (!ppv) {
+        return E_POINTER;
+    }
+    if (memcmp(&riid, &kIidIUnknown, sizeof(GUID)) == 0) {
+        *ppv = pThis;
+        return S_OK;
+    }
+    Wh_Log(L"[BYPASS][DummyHandler] QI unsupported {%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+           riid.Data1, riid.Data2, riid.Data3,
+           riid.Data4[0], riid.Data4[1], riid.Data4[2], riid.Data4[3],
+           riid.Data4[4], riid.Data4[5], riid.Data4[6], riid.Data4[7]);
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+}
+
+ULONG STDMETHODCALLTYPE DummyHandler_AddRef(void*) {
+    return 1;
+}
+
+ULONG STDMETHODCALLTYPE DummyHandler_Release(void*) {
+    return 1;
+}
+
+template <int Slot>
+#ifdef _WIN64
+HRESULT STDMETHODCALLTYPE DummyHandler_Stub(void* pThis, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    Wh_Log(L"[BYPASS][DummyHandler] slot=%d this=%p a1=0x%llX a2=0x%llX a3=0x%llX",
+           Slot,
+           pThis,
+           static_cast<unsigned long long>(a1),
+           static_cast<unsigned long long>(a2),
+           static_cast<unsigned long long>(a3));
+    return S_OK;
+}
+#else
+HRESULT STDMETHODCALLTYPE DummyHandler_Stub(void* pThis) {
+    Wh_Log(L"[BYPASS][DummyHandler] slot=%d this=%p", Slot, pThis);
+    return S_OK;
+}
+#endif
+
+void HideStandaloneCandidates();
+std::wstring MakeStandaloneCandidateText(unsigned int index1Based, const std::wstring& preedit);
+
+// Verified from InputService.dll!ChxIME::CandidateHandlerConversionPinyin::`vftable'{for `ICandidateUIHandler2'}:
+//   slot[5]: HRESULT OnCandidateItemSelected(unsigned int index, ICandidateList* pList, uint32_t selectType)
+HRESULT STDMETHODCALLTYPE DummyHandler_OnCandidateItemSelected(
+    void* pThis,
+    unsigned int index,
+    void* pList,
+    uint32_t selectType) {
+    Wh_Log(L"[BYPASS][MouseSelect] this=%p index=%u list=%p selectType=%u",
+           pThis, index, pList, selectType);
+
+    if (!g_settings.standaloneBypass.load(std::memory_order_relaxed)) {
+        return S_OK;
+    }
+
+    std::wstring commitText;
+    if (pList && CandList_GetItem && CandItem_GetDisplayStringRef) {
+        void* pItem = nullptr;
+        if (SUCCEEDED(CandList_GetItem(
+#ifdef _WIN64
+                pList,
+#else
+                pList, nullptr,
+#endif
+                index, &pItem)) && pItem) {
+            const wchar_t* pszText = nullptr;
+            if (SUCCEEDED(CandItem_GetDisplayStringRef(
+#ifdef _WIN64
+                    pItem,
+#else
+                    pItem, nullptr,
+#endif
+                    &pszText)) && pszText) {
+                commitText = pszText;
+            }
+            ComRelease(pItem);
+        }
+    }
+
+    std::wstring oldPreedit;
+    AcquireSRWLockExclusive(&g_bypassLock);
+    oldPreedit = std::move(g_bypassPreedit);
+    g_bypassPreedit.clear();
+    ZeroMemory(g_bypassSwallowedVks, sizeof(g_bypassSwallowedVks));
+    ReleaseSRWLockExclusive(&g_bypassLock);
+
+    if (commitText.empty() && !oldPreedit.empty()) {
+        commitText = MakeStandaloneCandidateText(index + 1, oldPreedit);
+    }
+
+    if (!commitText.empty()) {
+        void* pEditBuf = g_activeEditBufferClient.load(std::memory_order_acquire);
+        CommitTextViaEditBuffer(pEditBuf, commitText.c_str());
+    }
+    HideStandaloneCandidates();
+    return S_OK;
+}
+
+void* g_dummyCandHandlerVtbl[] = {
+    reinterpret_cast<void*>(&DummyHandler_QueryInterface),
+    reinterpret_cast<void*>(&DummyHandler_AddRef),
+    reinterpret_cast<void*>(&DummyHandler_Release),
+    reinterpret_cast<void*>(&DummyHandler_Stub<3>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<4>),
+    reinterpret_cast<void*>(&DummyHandler_OnCandidateItemSelected),
+    reinterpret_cast<void*>(&DummyHandler_Stub<6>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<7>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<8>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<9>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<10>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<11>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<12>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<13>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<14>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<15>),
+};
+
+DummyCandidateUIHandler2 g_dummyCandHandler = {g_dummyCandHandlerVtbl};
+
+void UpdatePreeditViaEditBuffer(void* pEditBuf, const wchar_t* preedit) {
+    if (!pEditBuf ||
+        !EditBuf_StartComposition_Original ||
+        !EditBuf_UpdateText_Original) {
+        Wh_Log(L"[BYPASS][Preedit] skipped (pEditBuf=%p start=%d update=%d)",
+               pEditBuf,
+               EditBuf_StartComposition_Original != nullptr,
+               EditBuf_UpdateText_Original != nullptr);
+        return;
+    }
+#ifdef _WIN64
+    const auto* base = reinterpret_cast<const uint8_t*>(pEditBuf);
+    void* pCoreEditBuf = *reinterpret_cast<void* const*>(base + 0x10);
+    if (!pCoreEditBuf) {
+        Wh_Log(L"[BYPASS][Preedit] skipped (ICoreTextEditBuffer at +0x10 is null)");
+        return;
+    }
+
+    void* pCoreComp = *reinterpret_cast<void* const*>(base + 0x18);
+    bool reusedComp = (pCoreComp != nullptr);
+    HRESULT hrStart = S_OK;
+    if (!reusedComp) {
+        hrStart = EditBuf_StartComposition_Original(pEditBuf);
+    }
+
+    HRESULT hrUpdate = E_FAIL;
+    if (SUCCEEDED(hrStart)) {
+        // Put preedit into pComposing (2nd param) to render native underlined composition text.
+        MsvcWStringView sEmpty = MakeMsvcWStringView(L"");
+        MsvcWStringView sPreedit = MakeMsvcWStringView(preedit);
+        hrUpdate = EditBuf_UpdateText_Original(pEditBuf, &sEmpty, &sPreedit);
+    }
+    Wh_Log(L"[BYPASS][Preedit] pEditBuf=%p preedit='%s' reusedComp=%d start=0x%08lX update=0x%08lX",
+           pEditBuf,
+           preedit ? preedit : L"",
+           reusedComp ? 1 : 0,
+           static_cast<unsigned long>(hrStart),
+           static_cast<unsigned long>(hrUpdate));
+#endif
+}
+
+void CancelCompositionViaEditBuffer(void* pEditBuf) {
+    if (!pEditBuf || !EditBuf_CompleteComposition_Original) {
+        return;
+    }
+#ifdef _WIN64
+    const auto* base = reinterpret_cast<const uint8_t*>(pEditBuf);
+    void* pCoreEditBuf = *reinterpret_cast<void* const*>(base + 0x10);
+    void* pCoreComp = *reinterpret_cast<void* const*>(base + 0x18);
+    if (!pCoreEditBuf || !pCoreComp) {
+        return;
+    }
+
+    // Verified from InputService.dll!EditBufferClientTSF3::RefreshComposition:
+    //   _UpdateText(L"", L"") returns early without clearing when combined text is empty.
+    //   _CompleteComposition(2) discards/cancels the active composition without committing.
+    HRESULT hrComplete = EditBuf_CompleteComposition_Original(pEditBuf, 2);
+    Wh_Log(L"[BYPASS][Cancel] pEditBuf=%p complete(2)=0x%08lX",
+           pEditBuf,
+           static_cast<unsigned long>(hrComplete));
+#endif
+}
+
+constexpr unsigned int kStandaloneCandCount = 5;
+
+std::wstring MakeStandaloneCandidateText(unsigned int index1Based, const std::wstring& preedit) {
+    return L"Rime旁路" + std::to_wstring(index1Based) + L":" + preedit;
+}
+
+void ShowStandaloneCandidates(const std::wstring& preedit) {
+    void* pCandClient = g_activeCandidateClient.load(std::memory_order_acquire);
+    if (!pCandClient ||
+        !CandClient_SubmitCandidateList_Original ||
+        !CandList_Create ||
+        !CandItem_Create ||
+        !CandItem_SetDisplayString ||
+        !CandList_AddItem) {
+        Wh_Log(L"[BYPASS][CandSubmit] skipped (client=%p submit=%d createList=%d createItem=%d setDisp=%d add=%d)",
+               pCandClient,
+               CandClient_SubmitCandidateList_Original != nullptr,
+               CandList_Create != nullptr,
+               CandItem_Create != nullptr,
+               CandItem_SetDisplayString != nullptr,
+               CandList_AddItem != nullptr);
+        return;
+    }
+
+    void* pList = nullptr;
+    HRESULT hrList = CandList_Create(&pList);
+    if (FAILED(hrList) || !pList) {
+        Wh_Log(L"[BYPASS][CandSubmit] CreateCandidateList failed hr=0x%08lX",
+               static_cast<unsigned long>(hrList));
+        return;
+    }
+
+    if (CandList_SetCountPerPage) {
+        CandList_SetCountPerPage(
+#ifdef _WIN64
+            pList,
+#else
+            pList, nullptr,
+#endif
+            kStandaloneCandCount);
+    }
+
+    unsigned int added = 0;
+    for (unsigned int i = 1; i <= kStandaloneCandCount; ++i) {
+        void* pItem = nullptr;
+        if (SUCCEEDED(CandItem_Create(&pItem)) && pItem) {
+            std::wstring label = MakeStandaloneCandidateText(i, preedit);
+            if (SUCCEEDED(CandItem_SetDisplayString(
+#ifdef _WIN64
+                    pItem,
+#else
+                    pItem, nullptr,
+#endif
+                    label.c_str())) &&
+                SUCCEEDED(CandList_AddItem(
+#ifdef _WIN64
+                    pList,
+#else
+                    pList, nullptr,
+#endif
+                    pItem))) {
+                ++added;
+            }
+            ComRelease(pItem);
+        }
+    }
+
+    HRESULT hrSubmit = CandClient_SubmitCandidateList_Original(
+#ifdef _WIN64
+        pCandClient,
+#else
+        pCandClient, nullptr,
+#endif
+        pList,
+        0,
+        &g_dummyCandHandler);
+
+    ComRelease(pList);
+
+    Wh_Log(L"[BYPASS][CandSubmit] client=%p list=%p handler=%p items=%u hr=0x%08lX",
+           pCandClient,
+           pList,
+           &g_dummyCandHandler,
+           added,
+           static_cast<unsigned long>(hrSubmit));
+}
+
+void HideStandaloneCandidates() {
+    void* pCandClient = g_activeCandidateClient.load(std::memory_order_acquire);
+    if (!pCandClient || !CandClient_Hide_Original) {
+        return;
+    }
+    HRESULT hr = CandClient_Hide_Original(
+#ifdef _WIN64
+        pCandClient,
+#else
+        pCandClient, nullptr,
+#endif
+        0);
+    Wh_Log(L"[BYPASS][CandHide] client=%p hr=0x%08lX",
+           pCandClient,
+           static_cast<unsigned long>(hr));
+}
+
+HRESULT HandleStandaloneKeyDown(void* pKeyEventArgs, const CoreKeyInfo& key) {
+    if (!key.valid) {
+        SetCoreTextKeyEventHandled(pKeyEventArgs, false);
+        return S_OK;
+    }
+
+    bool ctrlOrAltOrWin =
+        (GetKeyState(VK_CONTROL) & 0x8000) != 0 ||
+        (GetKeyState(VK_MENU) & 0x8000) != 0 ||
+        (GetKeyState(VK_LWIN) & 0x8000) != 0 ||
+        (GetKeyState(VK_RWIN) & 0x8000) != 0;
+    bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+    if (ctrlOrAltOrWin) {
+        SetCoreTextKeyEventHandled(pKeyEventArgs, false);
+        if (g_settings.logKeys.load(std::memory_order_relaxed)) {
+            Wh_Log(L"[BYPASS][OnKeyDown] PASS (modifier) VK=0x%02X", key.virtualKey);
+        }
+        return S_OK;
+    }
+
+    enum class Action {
+        PassThrough,
+        UpdatePreedit,
+        Cancel,
+        CommitText,
+    };
+
+    Action action = Action::PassThrough;
+    std::wstring snapshotPreedit;
+    std::wstring commitText;
+
+    AcquireSRWLockExclusive(&g_bypassLock);
+    if (key.virtualKey >= 'A' && key.virtualKey <= 'Z' && !shiftDown) {
+        g_bypassPreedit.push_back(static_cast<wchar_t>(L'a' + (key.virtualKey - 'A')));
+        snapshotPreedit = g_bypassPreedit;
+        action = Action::UpdatePreedit;
+    } else if (!g_bypassPreedit.empty()) {
+        if (key.virtualKey == VK_BACK) {
+            g_bypassPreedit.pop_back();
+            if (g_bypassPreedit.empty()) {
+                action = Action::Cancel;
+            } else {
+                snapshotPreedit = g_bypassPreedit;
+                action = Action::UpdatePreedit;
+            }
+        } else if (key.virtualKey == VK_ESCAPE) {
+            g_bypassPreedit.clear();
+            action = Action::Cancel;
+        } else if (key.virtualKey == VK_RETURN) {
+            commitText = g_bypassPreedit;
+            g_bypassPreedit.clear();
+            action = Action::CommitText;
+        } else if (key.virtualKey == VK_SPACE) {
+            commitText = MakeStandaloneCandidateText(1, g_bypassPreedit);
+            g_bypassPreedit.clear();
+            action = Action::CommitText;
+        } else if (!shiftDown && key.virtualKey >= '1' && key.virtualKey <= ('0' + kStandaloneCandCount)) {
+            unsigned int digit = key.virtualKey - '0';
+            commitText = MakeStandaloneCandidateText(digit, g_bypassPreedit);
+            g_bypassPreedit.clear();
+            action = Action::CommitText;
+        }
+    }
+
+    if (action != Action::PassThrough && key.virtualKey < 256) {
+        g_bypassSwallowedVks[key.virtualKey] = true;
+    }
+    ReleaseSRWLockExclusive(&g_bypassLock);
+
+    if (action == Action::PassThrough) {
+        SetCoreTextKeyEventHandled(pKeyEventArgs, false);
+        if (g_settings.logKeys.load(std::memory_order_relaxed)) {
+            Wh_Log(L"[BYPASS][OnKeyDown] PASS VK=0x%02X text='%s' (native engine skipped)",
+                   key.virtualKey,
+                   key.unicode.c_str());
+        }
+        return S_OK;
+    }
+
+    SetCoreTextKeyEventHandled(pKeyEventArgs, true);
+    void* pEditBuf = g_activeEditBufferClient.load(std::memory_order_acquire);
+
+    switch (action) {
+        case Action::UpdatePreedit:
+            UpdatePreeditViaEditBuffer(pEditBuf, snapshotPreedit.c_str());
+            ShowStandaloneCandidates(snapshotPreedit);
+            break;
+        case Action::Cancel:
+            CancelCompositionViaEditBuffer(pEditBuf);
+            HideStandaloneCandidates();
+            break;
+        case Action::CommitText:
+            CommitTextViaEditBuffer(pEditBuf, commitText.c_str());
+            HideStandaloneCandidates();
+            break;
+        case Action::PassThrough:
+            break;
+    }
+
+    if (g_settings.logKeys.load(std::memory_order_relaxed)) {
+        Wh_Log(L"[BYPASS][OnKeyDown] HANDLED VK=0x%02X action=%d preedit='%s' commit='%s'",
+               key.virtualKey,
+               static_cast<int>(action),
+               snapshotPreedit.c_str(),
+               commitText.c_str());
+    }
+    return S_OK;
+}
+
+HRESULT HandleStandaloneKeyUp(void* pKeyEventArgs, const CoreKeyInfo& key) {
+    bool swallowed = false;
+    if (key.valid && key.virtualKey < 256) {
+        AcquireSRWLockExclusive(&g_bypassLock);
+        swallowed = g_bypassSwallowedVks[key.virtualKey];
+        g_bypassSwallowedVks[key.virtualKey] = false;
+        ReleaseSRWLockExclusive(&g_bypassLock);
+    }
+
+    SetCoreTextKeyEventHandled(pKeyEventArgs, swallowed);
+    if (g_settings.logKeys.load(std::memory_order_relaxed)) {
+        Wh_Log(L"[BYPASS][OnKeyUp]   VK=0x%02X handled=%d (native engine skipped)",
+               key.virtualKey,
+               swallowed ? 1 : 0);
+    }
+    return S_OK;
+}
 
 // -----------------------------------------------------------------------------
 // 1. Key Pipeline Hooks
@@ -435,6 +906,10 @@ HRESULT WH_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* pK
             CommitTextViaEditBuffer(pEditBuf, L"测");
         }
         return S_OK;
+    }
+
+    if (g_settings.standaloneBypass.load(std::memory_order_relaxed)) {
+        return HandleStandaloneKeyDown(pKeyEventArgs, before);
     }
 
     // When overrideCandidates is active and custom candidates are visible,
@@ -529,6 +1004,10 @@ HRESULT WH_THISCALL Host_OnKeyUp_Hook(THIS_DECL_COMMA void* pContext, void* pKey
                before.virtualKey,
                putOk ? 1 : 0);
         return S_OK;
+    }
+
+    if (g_settings.standaloneBypass.load(std::memory_order_relaxed)) {
+        return HandleStandaloneKeyUp(pKeyEventArgs, before);
     }
 
     if (before.valid && before.virtualKey != 0) {
@@ -627,6 +1106,17 @@ using Host_OnFocusRemoved_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pConte
 Host_OnFocusRemoved_t Host_OnFocusRemoved_Original = nullptr;
 
 HRESULT WH_THISCALL Host_OnFocusRemoved_Hook(THIS_DECL_COMMA void* pContext, void* pArgs) {
+    if (g_settings.standaloneBypass.load(std::memory_order_relaxed)) {
+        bool hadPreedit = false;
+        AcquireSRWLockExclusive(&g_bypassLock);
+        hadPreedit = !g_bypassPreedit.empty();
+        g_bypassPreedit.clear();
+        ZeroMemory(g_bypassSwallowedVks, sizeof(g_bypassSwallowedVks));
+        ReleaseSRWLockExclusive(&g_bypassLock);
+        if (hadPreedit) {
+            HideStandaloneCandidates();
+        }
+    }
     g_activeEditBufferClient.store(nullptr, std::memory_order_release);
     g_activeInputMethodPinyin.store(nullptr, std::memory_order_release);
     g_activeCandCount.store(0, std::memory_order_release);
@@ -748,14 +1238,45 @@ std::wstring FormatCandidatePreview(void* pCandList, unsigned int* outCount) {
     return preview;
 }
 
-using CandClient_SubmitCandidateList_t =
-    HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pCandList, unsigned int listType, void* pHandler);
-CandClient_SubmitCandidateList_t CandClient_SubmitCandidateList_Original = nullptr;
+HRESULT WH_THISCALL CandClient_Initialize_Hook(THIS_DECL_COMMA void* pWinClient) {
+    g_activeCandidateClient.store(pThis, std::memory_order_release);
+    HRESULT hr = CandClient_Initialize_Original(THIS_PASS_COMMA pWinClient);
+    if (g_settings.logCandidates.load(std::memory_order_relaxed)) {
+        Wh_Log(L"[Cand][Init] client=%p winClient=%p hr=0x%08lX",
+               pThis, pWinClient, static_cast<unsigned long>(hr));
+    }
+    return hr;
+}
+
+HRESULT WH_THISCALL CandClient_Uninitialize_Hook(THIS_DECL) {
+    void* expected = pThis;
+    g_activeCandidateClient.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+    HRESULT hr = CandClient_Uninitialize_Original(THIS_PASS);
+    if (g_settings.logCandidates.load(std::memory_order_relaxed)) {
+        Wh_Log(L"[Cand][Uninit] client=%p hr=0x%08lX",
+               pThis, static_cast<unsigned long>(hr));
+    }
+    return hr;
+}
+
+HRESULT WH_THISCALL CandClient_HideAll_Hook(THIS_DECL) {
+    if (!g_activeCandidateClient.load(std::memory_order_acquire)) {
+        g_activeCandidateClient.store(pThis, std::memory_order_release);
+    }
+    HRESULT hr = CandClient_HideAll_Original(THIS_PASS);
+    if (g_settings.logCandidates.load(std::memory_order_relaxed)) {
+        Wh_Log(L"[Cand][HideAll] client=%p hr=0x%08lX",
+               pThis, static_cast<unsigned long>(hr));
+    }
+    return hr;
+}
 
 HRESULT WH_THISCALL CandClient_SubmitCandidateList_Hook(
     THIS_DECL_COMMA void* pCandList,
     unsigned int listType,
     void* pHandler) {
+    g_activeCandidateClient.store(pThis, std::memory_order_release);
+
     if (g_settings.logCandidates.load(std::memory_order_relaxed)) {
         unsigned int count = 0;
         std::wstring preview = FormatCandidatePreview(pCandList, &count);
@@ -830,6 +1351,9 @@ HRESULT WH_THISCALL CandClient_SubmitCandidateList_Hook(
 }
 
 HRESULT WH_THISCALL CandClient_Hide_Hook(THIS_DECL_COMMA unsigned int listType) {
+    if (!g_activeCandidateClient.load(std::memory_order_acquire)) {
+        g_activeCandidateClient.store(pThis, std::memory_order_release);
+    }
     g_activeCandCount.store(0, std::memory_order_release);
     HRESULT hr = CandClient_Hide_Original(THIS_PASS_COMMA listType);
     if (g_settings.logCandidates.load(std::memory_order_relaxed)) {
@@ -986,6 +1510,22 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
         // --- Candidate Pipeline (Hooks + Helpers) ---
         {
             {
+                LR"(public: virtual long __cdecl ChxIME::CandidateClient::Initialize(class ICandidateWindowClient *))",
+            },
+            &CandClient_Initialize_Original,
+            CandClient_Initialize_Hook,
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::CandidateClient::Uninitialize(void))",
+            },
+            &CandClient_Uninitialize_Original,
+            CandClient_Uninitialize_Hook,
+            true,
+        },
+        {
+            {
                 LR"(public: virtual long __cdecl ChxIME::CandidateClient::SubmitCandidateList(struct ICandidateList *,unsigned int,struct ICandidateUIHandler2 *))",
             },
             &CandClient_SubmitCandidateList_Original,
@@ -1002,10 +1542,35 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
         },
         {
             {
+                LR"(public: virtual long __cdecl ChxIME::CandidateClient::HideAll(void))",
+            },
+            &CandClient_HideAll_Original,
+            CandClient_HideAll_Hook,
+            true,
+        },
+        {
+            {
                 LR"(public: virtual long __cdecl ChxIME::CandidateClient::HandleEvent(struct tagCandidateEvent const *))",
             },
             &CandClient_HandleEvent_Original,
             CandClient_HandleEvent_Hook,
+            true,
+        },
+        {
+            {
+                LR"(public: static long __cdecl ChxIME::CandidateList::CreateCandidateList(struct ICandidateList * *))",
+                LR"(public: static long __cdecl ChxIME::CandidateList::CreateCandidateList(struct ICandidateList **))",
+            },
+            &CandList_Create,
+            static_cast<CandList_Create_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::CandidateList::SetCountPerPage(unsigned int))",
+            },
+            &CandList_SetCountPerPage,
+            static_cast<CandList_SetCountPerPage_t>(nullptr),
             true,
         },
         {
@@ -1091,10 +1656,15 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
            EditBuf_CompleteComposition_Original != nullptr,
            EditBuf_RefreshComposition_Original != nullptr,
            EditBuf_InsertChar_Original != nullptr);
-    Wh_Log(L"[Init] Cand: Submit=%d Hide=%d HandleEvt=%d | Helpers: CreateItem=%d SetDisp=%d GetDisp=%d Add=%d Clear=%d GetCnt=%d GetItem=%d",
+    Wh_Log(L"[Init] Cand: Init=%d Uninit=%d Submit=%d Hide=%d HideAll=%d HandleEvt=%d | Helpers: CreateList=%d SetPerPage=%d CreateItem=%d SetDisp=%d GetDisp=%d Add=%d Clear=%d GetCnt=%d GetItem=%d",
+           CandClient_Initialize_Original != nullptr,
+           CandClient_Uninitialize_Original != nullptr,
            CandClient_SubmitCandidateList_Original != nullptr,
            CandClient_Hide_Original != nullptr,
+           CandClient_HideAll_Original != nullptr,
            CandClient_HandleEvent_Original != nullptr,
+           CandList_Create != nullptr,
+           CandList_SetCountPerPage != nullptr,
            CandItem_Create != nullptr,
            CandItem_SetDisplayString != nullptr,
            CandItem_GetDisplayStringRef != nullptr,
