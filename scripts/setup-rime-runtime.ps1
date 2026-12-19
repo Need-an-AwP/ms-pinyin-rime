@@ -92,9 +92,10 @@ try {
         New-Item -ItemType Directory -Force -Path `
             (Join-Path $DataDir "cn_dicts"), `
             (Join-Path $DataDir "en_dicts"), `
-            (Join-Path $DataDir "opencc") | Out-Null
+            (Join-Path $DataDir "opencc"), `
+            (Join-Path $DataDir "lua") | Out-Null
 
-        Write-Host "[rime-ice] Copying trimmed dictionaries & schemas into rime-runtime\data ..." -ForegroundColor Cyan
+        Write-Host "[rime-ice] Copying dictionaries, schemas & Lua scripts into rime-runtime\data ..." -ForegroundColor Cyan
         $cnFiles = @("8105.dict.yaml", "base.dict.yaml", "ext.dict.yaml", "tencent.dict.yaml", "others.dict.yaml")
         foreach ($f in $cnFiles) {
             Copy-Item (Join-Path $iceDir "cn_dicts\$f") (Join-Path $DataDir "cn_dicts\") -Force
@@ -112,6 +113,7 @@ try {
 
         $rootFiles = @(
             "default.yaml",
+            "rime_ice.schema.yaml",
             "rime_ice.dict.yaml",
             "melt_eng.dict.yaml",
             "melt_eng.schema.yaml",
@@ -121,9 +123,11 @@ try {
         foreach ($f in $rootFiles) {
             Copy-Item (Join-Path $iceDir $f) $DataDir -Force
         }
+        if (Test-Path (Join-Path $iceDir "rime.lua")) {
+            Copy-Item (Join-Path $iceDir "rime.lua") $DataDir -Force
+        }
 
-        # Use the official no-Lua schema so standard librime works without extra plugins
-        Copy-Item (Join-Path $iceDir "others\no_lua_schema\rime_ice.schema.yaml") (Join-Path $DataDir "rime_ice.schema.yaml") -Force
+        Copy-Item (Join-Path $iceDir "lua\*") (Join-Path $DataDir "lua\") -Recurse -Force
     }
 
     if (-not $SkipDeploy) {

@@ -35,9 +35,9 @@
 - shiftToggleAscii: true
   $name: 单按 Shift 同步切换中英直通
   $description: 非组字状态下轻按 Shift 时同步切换英文直通模式（与任务栏中/英图标保持一致）
-- showComments: false
+- showComments: true
   $name: 显示候选词附注 (Comment)
-  $description: 若 Rime 候选带 comment，拼接显示在候选文本后
+  $description: 若 Rime 候选带 comment（如错音错字提示、反查注音），拼接显示在候选文本后
 - logVerbose: false
   $name: 记录详细调试日志
   $description: 调试用，日常使用建议关闭
@@ -85,6 +85,9 @@ enum class ReqOp : uint32_t {
     Select = 3,
     Clear = 4,
     Deploy = 5,
+    SetPageSize = 6,
+    Highlight = 7,
+    LoadMore = 8,
 };
 
 enum RespFlags : uint32_t {
@@ -153,7 +156,7 @@ struct FrontendSettings {
     std::atomic<bool> enabled{true};
     std::atomic<uint32_t> pipeTimeoutMs{150};
     std::atomic<bool> shiftToggleAscii{true};
-    std::atomic<bool> showComments{false};
+    std::atomic<bool> showComments{true};
     std::atomic<bool> logVerbose{false};
 };
 
@@ -190,11 +193,20 @@ std::atomic<bool> g_isComposing{false};
 std::atomic<bool> g_asciiMode{false};
 bool g_swallowedVks[256] = {};
 bool g_shiftTapPending = false;
+std::wstring g_lastPreedit;
 
 SRWLOCK g_pipeLock = SRWLOCK_INIT;
 HANDLE g_hPipe = INVALID_HANDLE_VALUE;
 HANDLE g_hPipeIoEvent = nullptr;
 ULONGLONG g_reconnectAfterTick = 0;
+
+std::atomic<uint32_t> g_desiredPageSize{0};
+std::atomic<uint32_t> g_syncedPageSize{0};
+std::atomic<uint32_t> g_lastSubmittedCandCount{0};
+std::atomic<uint32_t> g_lastSubmittedPageSize{5};
+std::atomic<int32_t> g_lastHighlightedIndex{-1};
+std::atomic<bool> g_lastCandListExhausted{true};
+std::atomic<bool> g_isSubmittingCandList{false};
 
 // =============================================================================
 // String & COM Helpers
@@ -387,6 +399,7 @@ bool EnsurePipeConnectedLocked() {
     }
 
     g_hPipe = h;
+    g_syncedPageSize.store(0, std::memory_order_release);
     Wh_Log(L"[Pipe] Connected to %s", kPipeName);
     return true;
 }
@@ -499,8 +512,31 @@ bool ParseResponseBuffer(const std::vector<uint8_t>& buf, ParsedResponse& out) {
 
     out.commit = Utf8BytesToWide(buf.data() + pos, hdr.commitBytes);
     pos += hdr.commitBytes;
-    out.preedit = Utf8BytesToWide(buf.data() + pos, hdr.preeditBytes);
+    const size_t preeditOffset = pos;
+    out.preedit = Utf8BytesToWide(buf.data() + preeditOffset, hdr.preeditBytes);
     pos += hdr.preeditBytes;
+
+    // Convert Rime UTF-8 byte caret offset into UTF-16 code unit index for TSF3
+    int32_t caretBytes = hdr.caretPos;
+    if (caretBytes < 0) {
+        caretBytes = 0;
+    } else if (static_cast<uint32_t>(caretBytes) > hdr.preeditBytes) {
+        caretBytes = static_cast<int32_t>(hdr.preeditBytes);
+    }
+    int32_t caretUtf16 = 0;
+    if (caretBytes > 0) {
+        int wlen = MultiByteToWideChar(
+            CP_UTF8, 0,
+            reinterpret_cast<const char*>(buf.data() + preeditOffset),
+            caretBytes, nullptr, 0);
+        if (wlen > 0) {
+            caretUtf16 = wlen;
+        }
+    }
+    if (caretUtf16 > static_cast<int32_t>(out.preedit.size())) {
+        caretUtf16 = static_cast<int32_t>(out.preedit.size());
+    }
+    out.caretPos = caretUtf16;
 
     out.candidates.clear();
     out.candidates.reserve(hdr.candCount);
@@ -618,6 +654,46 @@ EditBuf_SetEditBuffer_t EditBuf_SetEditBuffer_Original = nullptr;
 using EditBuf_RefreshComposition_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pPool);
 EditBuf_RefreshComposition_t EditBuf_RefreshComposition_Original = nullptr;
 
+using ImeSettingHelper_GetCWCandidateCountSetting_t = HRESULT(__cdecl*)(unsigned long* pCount);
+ImeSettingHelper_GetCWCandidateCountSetting_t ImeSettingHelper_GetCWCandidateCountSetting = nullptr;
+
+using ImeConfigMgr_OnUpdate_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+ImeConfigMgr_OnUpdate_t ImeConfigMgr_OnUpdate_Original = nullptr;
+
+using ProcCtx_RefreshImeSettings_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+ProcCtx_RefreshImeSettings_t ProcCtx_RefreshImeSettings_Original = nullptr;
+
+void RefreshNativeCandidateCount() {
+    if (!ImeSettingHelper_GetCWCandidateCountSetting) {
+        return;
+    }
+    unsigned long count = 0;
+    HRESULT hr = ImeSettingHelper_GetCWCandidateCountSetting(&count);
+    if (SUCCEEDED(hr) && count >= 1 && count <= 10) {
+        uint32_t prev = g_desiredPageSize.exchange(static_cast<uint32_t>(count), std::memory_order_acq_rel);
+        if (prev != count) {
+            Wh_Log(L"[Sync] Native candidate count=%lu (prev=%u)", count, prev);
+        }
+    }
+}
+
+void SyncPageSizeIfNeeded() {
+    uint32_t desired = g_desiredPageSize.load(std::memory_order_acquire);
+    if (desired == 0) {
+        RefreshNativeCandidateCount();
+        desired = g_desiredPageSize.load(std::memory_order_acquire);
+    }
+    if (desired == 0 || desired == g_syncedPageSize.load(std::memory_order_acquire)) {
+        return;
+    }
+    ParsedResponse syncResp;
+    if (SendBridgeRequest(ReqOp::SetPageSize, desired, 0, 0, syncResp) &&
+        syncResp.valid && syncResp.isReady && syncResp.handled) {
+        g_syncedPageSize.store(desired, std::memory_order_release);
+        Wh_Log(L"[Sync] Synced Rime page_size=%u", desired);
+    }
+}
+
 // MSVC x64 std::wstring ABI (32 bytes, read-only view for _UpdateText)
 struct MsvcWStringView {
     union {
@@ -669,11 +745,12 @@ void CommitTextViaEditBuffer(void* pEditBuf, const wchar_t* text) {
         MsvcWStringView sEmpty = MakeMsvcWStringView(L"");
         EditBuf_UpdateText_Original(pEditBuf, &sText, &sEmpty);
         EditBuf_CompleteComposition_Original(pEditBuf, 0);
+        g_lastPreedit.clear();
     }
 #endif
 }
 
-void UpdatePreeditViaEditBuffer(void* pEditBuf, const wchar_t* preedit) {
+void UpdatePreeditViaEditBuffer(void* pEditBuf, const wchar_t* preedit, int32_t caretPosUtf16) {
     if (!pEditBuf ||
         !EditBuf_StartComposition_Original ||
         !EditBuf_UpdateText_Original) {
@@ -686,11 +763,40 @@ void UpdatePreeditViaEditBuffer(void* pEditBuf, const wchar_t* preedit) {
         return;
     }
     void* pCoreComp = *reinterpret_cast<void* const*>(base + 0x18);
+    bool textChanged = (!pCoreComp || g_lastPreedit != preedit);
     HRESULT hrStart = pCoreComp ? S_OK : EditBuf_StartComposition_Original(pEditBuf);
     if (SUCCEEDED(hrStart)) {
-        MsvcWStringView sEmpty = MakeMsvcWStringView(L"");
-        MsvcWStringView sPreedit = MakeMsvcWStringView(preedit);
-        EditBuf_UpdateText_Original(pEditBuf, &sEmpty, &sPreedit);
+        if (textChanged) {
+            MsvcWStringView sEmpty = MakeMsvcWStringView(L"");
+            MsvcWStringView sPreedit = MakeMsvcWStringView(preedit);
+            EditBuf_UpdateText_Original(pEditBuf, &sEmpty, &sPreedit);
+            g_lastPreedit = preedit ? preedit : L"";
+        }
+
+        // Sync caret inside TSF3 composition via ICoreTextComposition vtbl[14] (+0x70),
+        // matching ChxIME::EditBufferClientTSF3::_RefreshCaretInComposition.
+        pCoreComp = *reinterpret_cast<void* const*>(base + 0x18);
+        if (pCoreComp) {
+            int32_t preeditLen = preedit ? static_cast<int32_t>(wcslen(preedit)) : 0;
+            int32_t clamped = caretPosUtf16;
+            if (clamped < 0) {
+                clamped = 0;
+            } else if (clamped > preeditLen) {
+                clamped = preeditLen;
+            }
+            void** compVtbl = *reinterpret_cast<void***>(pCoreComp);
+            if (compVtbl && compVtbl[14]) {
+                using Comp_SetCaret_t = HRESULT(WINAPI*)(void*, uint64_t);
+                uint64_t packedCaret = static_cast<uint64_t>(static_cast<uint32_t>(clamped));
+                HRESULT hrCaret = reinterpret_cast<Comp_SetCaret_t>(compVtbl[14])(pCoreComp, packedCaret);
+                if (FAILED(hrCaret) || clamped != preeditLen ||
+                    g_settings.logVerbose.load(std::memory_order_relaxed)) {
+                    Wh_Log(L"[Caret] preedit='%s' len=%d caret=%d changed=%d hr=0x%08lX",
+                           preedit ? preedit : L"", preeditLen, clamped,
+                           textChanged ? 1 : 0, static_cast<unsigned long>(hrCaret));
+                }
+            }
+        }
     }
 #endif
 }
@@ -707,9 +813,11 @@ void CancelCompositionViaEditBuffer(void* pEditBuf) {
         return;
     }
     EditBuf_CompleteComposition_Original(pEditBuf, 2);
+    g_lastPreedit.clear();
 #endif
 }
 
+void ShowRimeCandidates(const ParsedResponse& resp);
 void HideRimeCandidates();
 void ApplyRimeResponse(const ParsedResponse& resp);
 
@@ -771,6 +879,54 @@ HRESULT STDMETHODCALLTYPE DummyHandler_OnCandidateItemSelected(
     return S_OK;
 }
 
+HRESULT STDMETHODCALLTYPE DummyHandler_OnCandidateItemHighlighted(
+    void* /*pThis*/,
+    unsigned int index,
+    void* /*pList*/) {
+    if (!g_settings.enabled.load(std::memory_order_relaxed) ||
+        !g_isComposing.load(std::memory_order_acquire) ||
+        g_isSubmittingCandList.load(std::memory_order_acquire)) {
+        return S_OK;
+    }
+
+    int32_t idx = static_cast<int32_t>(index);
+    int32_t prev = g_lastHighlightedIndex.exchange(idx, std::memory_order_acq_rel);
+    if (prev == idx) {
+        return S_OK;
+    }
+
+    ParsedResponse hiResp;
+    SendBridgeRequest(ReqOp::Highlight, index, 0, 0, hiResp);
+
+    uint32_t total = g_lastSubmittedCandCount.load(std::memory_order_acquire);
+    uint32_t pageSize = g_lastSubmittedPageSize.load(std::memory_order_acquire);
+    if (!g_lastCandListExhausted.load(std::memory_order_acquire) &&
+        total > 0 && index + pageSize >= total) {
+        ParsedResponse moreResp;
+        if (SendBridgeRequest(ReqOp::LoadMore, index + 50, 0, 0, moreResp) &&
+            moreResp.valid && !moreResp.candidates.empty()) {
+            ShowRimeCandidates(moreResp);
+        }
+    }
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE DummyHandler_OnRequestCandidateItems(void* /*pThis*/) {
+    if (!g_settings.enabled.load(std::memory_order_relaxed) ||
+        !g_isComposing.load(std::memory_order_acquire) ||
+        g_isSubmittingCandList.load(std::memory_order_acquire) ||
+        g_lastCandListExhausted.load(std::memory_order_acquire)) {
+        return S_OK;
+    }
+
+    ParsedResponse moreResp;
+    if (SendBridgeRequest(ReqOp::LoadMore, 0, 0, 0, moreResp) &&
+        moreResp.valid && !moreResp.candidates.empty()) {
+        ShowRimeCandidates(moreResp);
+    }
+    return S_OK;
+}
+
 void* g_dummyCandHandlerVtbl[] = {
     reinterpret_cast<void*>(&DummyHandler_QueryInterface),
     reinterpret_cast<void*>(&DummyHandler_AddRef),
@@ -780,10 +936,10 @@ void* g_dummyCandHandlerVtbl[] = {
     reinterpret_cast<void*>(&DummyHandler_OnCandidateItemSelected),
     reinterpret_cast<void*>(&DummyHandler_Stub<6>),
     reinterpret_cast<void*>(&DummyHandler_Stub<7>),
-    reinterpret_cast<void*>(&DummyHandler_Stub<8>),
+    reinterpret_cast<void*>(&DummyHandler_OnCandidateItemHighlighted),
     reinterpret_cast<void*>(&DummyHandler_Stub<9>),
     reinterpret_cast<void*>(&DummyHandler_Stub<10>),
-    reinterpret_cast<void*>(&DummyHandler_Stub<11>),
+    reinterpret_cast<void*>(&DummyHandler_OnRequestCandidateItems),
     reinterpret_cast<void*>(&DummyHandler_Stub<12>),
     reinterpret_cast<void*>(&DummyHandler_Stub<13>),
     reinterpret_cast<void*>(&DummyHandler_Stub<14>),
@@ -824,11 +980,7 @@ void ShowRimeCandidates(const ParsedResponse& resp) {
     for (size_t i = 0; i < resp.candidates.size(); ++i) {
         void* pItem = nullptr;
         if (SUCCEEDED(CandItem_Create(&pItem)) && pItem) {
-            std::wstring label;
-            if (resp.highlighted > 0 && static_cast<int32_t>(i) == resp.highlighted) {
-                label += L"\u25B8 ";
-            }
-            label += resp.candidates[i].text;
+            std::wstring label = resp.candidates[i].text;
             if (showComments && !resp.candidates[i].comment.empty()) {
                 label += L" ";
                 label += resp.candidates[i].comment;
@@ -852,6 +1004,17 @@ void ShowRimeCandidates(const ParsedResponse& resp) {
         }
     }
 
+    unsigned int highlightIdx = 0;
+    if (resp.highlighted > 0 && static_cast<size_t>(resp.highlighted) < resp.candidates.size()) {
+        highlightIdx = static_cast<unsigned int>(resp.highlighted);
+    }
+
+    g_lastSubmittedCandCount.store(static_cast<uint32_t>(resp.candidates.size()), std::memory_order_release);
+    g_lastSubmittedPageSize.store(perPage > 0 ? perPage : 5, std::memory_order_release);
+    g_lastHighlightedIndex.store(static_cast<int32_t>(highlightIdx), std::memory_order_release);
+    g_lastCandListExhausted.store(resp.isLastPage, std::memory_order_release);
+
+    g_isSubmittingCandList.store(true, std::memory_order_release);
     CandClient_SubmitCandidateList_Original(
 #ifdef _WIN64
         pCandClient,
@@ -859,13 +1022,18 @@ void ShowRimeCandidates(const ParsedResponse& resp) {
         pCandClient, nullptr,
 #endif
         pList,
-        0,
+        highlightIdx,
         &g_dummyCandHandler);
+    g_isSubmittingCandList.store(false, std::memory_order_release);
 
     ComRelease(pList);
 }
 
 void HideRimeCandidates() {
+    g_lastSubmittedCandCount.store(0, std::memory_order_release);
+    g_lastHighlightedIndex.store(-1, std::memory_order_release);
+    g_lastCandListExhausted.store(true, std::memory_order_release);
+
     void* pCandClient = g_activeCandidateClient.load(std::memory_order_acquire);
     if (!pCandClient || !CandClient_Hide_Original) {
         return;
@@ -887,7 +1055,7 @@ void ApplyRimeResponse(const ParsedResponse& resp) {
     }
 
     if (!resp.preedit.empty()) {
-        UpdatePreeditViaEditBuffer(pEditBuf, resp.preedit.c_str());
+        UpdatePreeditViaEditBuffer(pEditBuf, resp.preedit.c_str(), resp.caretPos);
     } else if (resp.commit.empty() && !resp.isComposing) {
         CancelCompositionViaEditBuffer(pEditBuf);
     }
@@ -1058,6 +1226,10 @@ HRESULT WH_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* pK
     if (ctrlDown)  mask |= kRimeControlMask;
     if (altDown)   mask |= kRimeAltMask;
 
+    if (!composing) {
+        SyncPageSizeIfNeeded();
+    }
+
     ParsedResponse resp;
     bool rpcOk = SendBridgeRequest(ReqOp::Key, keysym, mask, key.virtualKey, resp);
     if (!rpcOk || !resp.valid || !resp.isReady) {
@@ -1141,6 +1313,7 @@ HRESULT WH_THISCALL Host_OnFocusRemoved_Hook(THIS_DECL_COMMA void* pContext, voi
     AcquireSRWLockExclusive(&g_stateLock);
     ZeroMemory(g_swallowedVks, sizeof(g_swallowedVks));
     g_shiftTapPending = false;
+    g_lastPreedit.clear();
     ReleaseSRWLockExclusive(&g_stateLock);
 
     if (wasComposing) {
@@ -1194,6 +1367,18 @@ HRESULT WH_THISCALL CandClient_HideAll_Hook(THIS_DECL) {
         g_activeCandidateClient.store(pThis, std::memory_order_release);
     }
     return CandClient_HideAll_Original(THIS_PASS);
+}
+
+HRESULT WH_THISCALL ImeConfigMgr_OnUpdate_Hook(THIS_DECL) {
+    HRESULT hr = ImeConfigMgr_OnUpdate_Original(THIS_PASS);
+    RefreshNativeCandidateCount();
+    return hr;
+}
+
+HRESULT WH_THISCALL ProcCtx_RefreshImeSettings_Hook(THIS_DECL) {
+    HRESULT hr = ProcCtx_RefreshImeSettings_Original(THIS_PASS);
+    RefreshNativeCandidateCount();
+    return hr;
 }
 
 // =============================================================================
@@ -1358,14 +1543,39 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             static_cast<CandList_AddItem_t>(nullptr),
             true,
         },
+        {
+            {
+                LR"(long __cdecl ImeSettingHelper::GetCWCandidateCountSetting(unsigned long *))",
+            },
+            &ImeSettingHelper_GetCWCandidateCountSetting,
+            static_cast<ImeSettingHelper_GetCWCandidateCountSetting_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(public: long __cdecl ChxIME::CImeConfigMgr::OnUpdate(void))",
+            },
+            &ImeConfigMgr_OnUpdate_Original,
+            ImeConfigMgr_OnUpdate_Hook,
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::RefreshImeSettings(void))",
+            },
+            &ProcCtx_RefreshImeSettings_Original,
+            ProcCtx_RefreshImeSettings_Hook,
+            true,
+        },
     };
 
     bool ok = WindhawkUtils::HookSymbols(hInputService, hooks, ARRAYSIZE(hooks));
     if (ok) {
         g_inputServiceHooked.store(true, std::memory_order_release);
     }
+    RefreshNativeCandidateCount();
 
-    Wh_Log(L"[Init] HookSymbols ok=%d | Key=%d/%d Edit=%d/%d/%d/%d Cand=%d/%d/%d/%d/%d/%d",
+    Wh_Log(L"[Init] HookSymbols ok=%d | Key=%d/%d Edit=%d/%d/%d/%d Cand=%d/%d/%d/%d/%d/%d Cfg=%d/%d/%d(n=%u)",
            ok ? 1 : 0,
            Host_OnKeyDown_Original != nullptr,
            Host_OnKeyUp_Original != nullptr,
@@ -1378,7 +1588,11 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
            CandList_Create != nullptr,
            CandItem_Create != nullptr,
            CandItem_SetDisplayString != nullptr,
-           CandList_AddItem != nullptr);
+           CandList_AddItem != nullptr,
+           ImeSettingHelper_GetCWCandidateCountSetting != nullptr,
+           ImeConfigMgr_OnUpdate_Original != nullptr,
+           ProcCtx_RefreshImeSettings_Original != nullptr,
+           g_desiredPageSize.load(std::memory_order_relaxed));
 
     ReleaseSRWLockExclusive(&g_initLock);
     return ok;

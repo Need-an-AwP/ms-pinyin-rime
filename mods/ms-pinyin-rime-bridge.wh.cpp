@@ -317,6 +317,9 @@ enum class ReqOp : uint32_t {
     Select = 3,
     Clear = 4,
     Deploy = 5,
+    SetPageSize = 6,
+    Highlight = 7,
+    LoadMore = 8,
 };
 
 enum RespFlags : uint32_t {
@@ -418,9 +421,130 @@ RimeApi* g_rimeApi = nullptr;
 RimeSessionId g_sessionId = 0;
 std::atomic<bool> g_rimeReady{false};
 bool g_setupCalled = false;
+int g_desiredPageSize = 0;
+int g_appliedPageSize = 0;
+constexpr int kDefaultCandFetchLimit = 50;
+constexpr int kMaxCandFetchLimit = 300;
+int g_candFetchLimit = kDefaultCandFetchLimit;
+std::string g_lastPreeditUtf8;
 
 std::string g_dataDirUtf8;
 std::string g_logDirUtf8;
+
+bool PatchBuiltSchemaPageSize(const BridgeSettings& cfg, int pageSize) {
+    if (pageSize < 1 || pageSize > 10 || cfg.schemaId.empty()) {
+        return false;
+    }
+    std::wstring schemaPath =
+        cfg.rimeDir + L"\\data\\build\\" + Utf8ToWide(cfg.schemaId.c_str()) + L".schema.yaml";
+
+    HANDLE hRead = CreateFileW(schemaPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hRead == INVALID_HANDLE_VALUE) {
+        Wh_Log(L"[Rime] PatchBuiltSchemaPageSize: cannot open '%s' err=%lu",
+               schemaPath.c_str(), GetLastError());
+        return false;
+    }
+
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(hRead, &fileSize) || fileSize.QuadPart <= 0 || fileSize.QuadPart > 8 * 1024 * 1024) {
+        CloseHandle(hRead);
+        return false;
+    }
+
+    std::string content(static_cast<size_t>(fileSize.QuadPart), '\0');
+    DWORD bytesRead = 0;
+    BOOL readOk = ReadFile(hRead, content.data(), static_cast<DWORD>(content.size()), &bytesRead, nullptr);
+    CloseHandle(hRead);
+    if (!readOk || bytesRead != content.size()) {
+        return false;
+    }
+
+    // Detect line ending style
+    const std::string nl = (content.find("\r\n") != std::string::npos) ? "\r\n" : "\n";
+    const std::string newPageLine = "  page_size: " + std::to_string(pageSize);
+
+    // Find top-level "menu:" section and replace its "  page_size:" line
+    bool replaced = false;
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t lineEnd = content.find('\n', pos);
+        size_t nextPos = (lineEnd == std::string::npos) ? content.size() : (lineEnd + 1);
+        size_t trimmedEnd = (lineEnd == std::string::npos) ? content.size() : lineEnd;
+        if (trimmedEnd > pos && content[trimmedEnd - 1] == '\r') {
+            --trimmedEnd;
+        }
+        if (content.compare(pos, trimmedEnd - pos, "menu:") == 0) {
+            size_t subPos = nextPos;
+            while (subPos < content.size()) {
+                size_t subEnd = content.find('\n', subPos);
+                size_t subNext = (subEnd == std::string::npos) ? content.size() : (subEnd + 1);
+                size_t subTrim = (subEnd == std::string::npos) ? content.size() : subEnd;
+                if (subTrim > subPos && content[subTrim - 1] == '\r') {
+                    --subTrim;
+                }
+                // Stop if we leave the indented menu: block
+                if (subTrim > subPos && content[subPos] != ' ' && content[subPos] != '\t' && content[subPos] != '#') {
+                    break;
+                }
+                if (subTrim - subPos >= 12 && content.compare(subPos, 12, "  page_size:") == 0) {
+                    content.replace(subPos, subTrim - subPos, newPageLine);
+                    replaced = true;
+                    break;
+                }
+                subPos = subNext;
+            }
+            if (!replaced) {
+                content.insert(nextPos, newPageLine + nl);
+                replaced = true;
+            }
+            break;
+        }
+        pos = nextPos;
+    }
+
+    if (!replaced) {
+        if (!content.empty() && content.back() != '\n') {
+            content += nl;
+        }
+        content += "menu:" + nl + newPageLine + nl;
+    }
+
+    HANDLE hWrite = CreateFileW(schemaPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hWrite == INVALID_HANDLE_VALUE) {
+        Wh_Log(L"[Rime] PatchBuiltSchemaPageSize: cannot write '%s' err=%lu",
+               schemaPath.c_str(), GetLastError());
+        return false;
+    }
+    DWORD bytesWritten = 0;
+    BOOL writeOk = WriteFile(hWrite, content.data(), static_cast<DWORD>(content.size()), &bytesWritten, nullptr);
+    CloseHandle(hWrite);
+    return writeOk && bytesWritten == content.size();
+}
+
+bool RecreateSessionLocked(const BridgeSettings& cfg) {
+    if (!g_rimeApi) {
+        return false;
+    }
+    if (g_sessionId && g_rimeApi->destroy_session) {
+        g_rimeApi->destroy_session(g_sessionId);
+        g_sessionId = 0;
+    }
+    g_sessionId = g_rimeApi->create_session();
+    if (!g_sessionId) {
+        Wh_Log(L"[Rime] create_session() failed");
+        return false;
+    }
+    if (!cfg.schemaId.empty() && g_rimeApi->select_schema) {
+        Bool selOk = g_rimeApi->select_schema(g_sessionId, cfg.schemaId.c_str());
+        Wh_Log(L"[Rime] select_schema('%s') -> %d", Utf8ToWide(cfg.schemaId.c_str()).c_str(), selOk);
+    }
+    if (g_rimeApi->set_option) {
+        g_rimeApi->set_option(g_sessionId, "ascii_mode", 0);
+    }
+    return true;
+}
 
 void RimeNotificationCallback(void* /*context_object*/,
                               RimeSessionId sessionId,
@@ -537,19 +661,14 @@ bool InitRimeEngineLocked(const BridgeSettings& cfg, bool fullDeploy) {
         Wh_Log(L"[Rime] Maintenance/deploy finished.");
     }
 
-    g_sessionId = g_rimeApi->create_session();
-    if (!g_sessionId) {
-        Wh_Log(L"[Rime] create_session() failed");
-        return false;
+    if (g_desiredPageSize >= 1 && g_desiredPageSize <= 10) {
+        if (PatchBuiltSchemaPageSize(cfg, g_desiredPageSize)) {
+            g_appliedPageSize = g_desiredPageSize;
+        }
     }
 
-    if (!cfg.schemaId.empty() && g_rimeApi->select_schema) {
-        Bool selOk = g_rimeApi->select_schema(g_sessionId, cfg.schemaId.c_str());
-        Wh_Log(L"[Rime] select_schema('%s') -> %d", Utf8ToWide(cfg.schemaId.c_str()).c_str(), selOk);
-    }
-    // Always keep Rime in Chinese mode; English bypass is managed by the frontend.
-    if (g_rimeApi->set_option) {
-        g_rimeApi->set_option(g_sessionId, "ascii_mode", 0);
+    if (!RecreateSessionLocked(cfg)) {
+        return false;
     }
 
     g_rimeReady.store(true, std::memory_order_release);
@@ -580,7 +699,7 @@ void AppendBytes(std::vector<uint8_t>& buf, const void* data, size_t len) {
     buf.insert(buf.end(), p, p + len);
 }
 
-std::vector<uint8_t> BuildStateResponseLocked(bool handled) {
+std::vector<uint8_t> BuildStateResponseLocked(bool handled, bool includeCandidates = true) {
     std::string commitText;
     std::string preeditText;
     struct CandEntry {
@@ -609,26 +728,73 @@ std::vector<uint8_t> BuildStateResponseLocked(bool handled) {
             if (ctx.composition.preedit) {
                 preeditText = ctx.composition.preedit;
             }
+            if (preeditText != g_lastPreeditUtf8) {
+                g_lastPreeditUtf8 = preeditText;
+                g_candFetchLimit = kDefaultCandFetchLimit;
+            }
+
             hdr.caretPos = ctx.composition.cursor_pos;
             hdr.pageNo = ctx.menu.page_no;
             hdr.pageSize = ctx.menu.page_size;
-            hdr.highlighted = ctx.menu.highlighted_candidate_index;
-            if (ctx.menu.is_last_page) {
-                hdr.flags |= kRespLastPage;
-            }
-            int count = ctx.menu.num_candidates;
-            if (count > 0 && ctx.menu.candidates) {
-                cands.reserve(static_cast<size_t>(count));
-                for (int i = 0; i < count; ++i) {
-                    CandEntry e;
-                    if (ctx.menu.candidates[i].text) {
-                        e.text = ctx.menu.candidates[i].text;
+            int safePageSize = (ctx.menu.page_size > 0) ? ctx.menu.page_size : 5;
+            int safePageNo = (ctx.menu.page_no >= 0) ? ctx.menu.page_no : 0;
+            int safeHi = (ctx.menu.highlighted_candidate_index >= 0) ? ctx.menu.highlighted_candidate_index : 0;
+            hdr.highlighted = safePageNo * safePageSize + safeHi;
+
+            if (includeCandidates && ctx.menu.num_candidates > 0) {
+                if (g_rimeApi->candidate_list_begin &&
+                    g_rimeApi->candidate_list_next &&
+                    g_rimeApi->candidate_list_end) {
+                    int minNeeded = (safePageNo + 3) * safePageSize;
+                    int fetchLimit = (g_candFetchLimit > minNeeded) ? g_candFetchLimit : minNeeded;
+                    if (fetchLimit > kMaxCandFetchLimit) {
+                        fetchLimit = kMaxCandFetchLimit;
                     }
-                    if (ctx.menu.candidates[i].comment) {
-                        e.comment = ctx.menu.candidates[i].comment;
+                    g_candFetchLimit = fetchLimit;
+
+                    RimeCandidateListIterator iter{};
+                    bool hasMore = false;
+                    if (g_rimeApi->candidate_list_begin(g_sessionId, &iter)) {
+                        cands.reserve(static_cast<size_t>(fetchLimit));
+                        while (static_cast<int>(cands.size()) < fetchLimit &&
+                               g_rimeApi->candidate_list_next(&iter)) {
+                            CandEntry e;
+                            if (iter.candidate.text) {
+                                e.text = iter.candidate.text;
+                            }
+                            if (iter.candidate.comment) {
+                                e.comment = iter.candidate.comment;
+                            }
+                            cands.push_back(std::move(e));
+                        }
+                        if (static_cast<int>(cands.size()) >= fetchLimit &&
+                            g_rimeApi->candidate_list_next(&iter)) {
+                            hasMore = true;
+                        }
+                        g_rimeApi->candidate_list_end(&iter);
                     }
-                    cands.push_back(std::move(e));
+                    if (!hasMore) {
+                        hdr.flags |= kRespLastPage;
+                    }
+                } else if (ctx.menu.candidates) {
+                    int count = ctx.menu.num_candidates;
+                    cands.reserve(static_cast<size_t>(count));
+                    for (int i = 0; i < count; ++i) {
+                        CandEntry e;
+                        if (ctx.menu.candidates[i].text) {
+                            e.text = ctx.menu.candidates[i].text;
+                        }
+                        if (ctx.menu.candidates[i].comment) {
+                            e.comment = ctx.menu.candidates[i].comment;
+                        }
+                        cands.push_back(std::move(e));
+                    }
+                    if (ctx.menu.is_last_page) {
+                        hdr.flags |= kRespLastPage;
+                    }
                 }
+            } else if (ctx.menu.is_last_page) {
+                hdr.flags |= kRespLastPage;
             }
             g_rimeApi->free_context(&ctx);
         }
@@ -677,10 +843,12 @@ std::vector<uint8_t> HandleBridgeRequest(const BridgeRequest& req) {
     AcquireSRWLockExclusive(&g_rimeLock);
 
     bool handled = false;
+    bool includeCandidates = true;
     if (req.magic == kProtoMagic && req.version == kProtoVersion) {
         switch (static_cast<ReqOp>(req.op)) {
             case ReqOp::Ping:
                 handled = true;
+                includeCandidates = false;
                 break;
 
             case ReqOp::Key:
@@ -697,12 +865,16 @@ std::vector<uint8_t> HandleBridgeRequest(const BridgeRequest& req) {
                 break;
 
             case ReqOp::Select:
-                if (g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed) &&
-                    g_rimeApi->select_candidate_on_current_page) {
-                    handled = g_rimeApi->select_candidate_on_current_page(
-                                  g_sessionId, static_cast<size_t>(req.arg1)) != 0;
+                if (g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed)) {
+                    if (g_rimeApi->select_candidate) {
+                        handled = g_rimeApi->select_candidate(
+                                      g_sessionId, static_cast<size_t>(req.arg1)) != 0;
+                    } else if (g_rimeApi->select_candidate_on_current_page) {
+                        handled = g_rimeApi->select_candidate_on_current_page(
+                                      g_sessionId, static_cast<size_t>(req.arg1)) != 0;
+                    }
                     if (g_logVerbose.load(std::memory_order_relaxed)) {
-                        Wh_Log(L"[Bridge][Select] index=%u -> handled=%d",
+                        Wh_Log(L"[Bridge][Select] globalIndex=%u -> handled=%d",
                                req.arg1, handled ? 1 : 0);
                     }
                 }
@@ -711,7 +883,10 @@ std::vector<uint8_t> HandleBridgeRequest(const BridgeRequest& req) {
             case ReqOp::Clear:
                 if (g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed)) {
                     g_rimeApi->clear_composition(g_sessionId);
+                    g_lastPreeditUtf8.clear();
+                    g_candFetchLimit = kDefaultCandFetchLimit;
                     handled = true;
+                    includeCandidates = false;
                     if (g_logVerbose.load(std::memory_order_relaxed)) {
                         Wh_Log(L"[Bridge][Clear]");
                     }
@@ -720,11 +895,65 @@ std::vector<uint8_t> HandleBridgeRequest(const BridgeRequest& req) {
 
             case ReqOp::Deploy:
                 handled = InitRimeEngineLocked(g_settings, true);
+                includeCandidates = false;
+                break;
+
+            case ReqOp::SetPageSize: {
+                int nextSize = static_cast<int>(req.arg1);
+                if (nextSize < 1) {
+                    nextSize = 1;
+                } else if (nextSize > 10) {
+                    nextSize = 10;
+                }
+                g_desiredPageSize = nextSize;
+                includeCandidates = false;
+                if (g_rimeApi && g_rimeReady.load(std::memory_order_relaxed)) {
+                    if (g_appliedPageSize == nextSize) {
+                        handled = true;
+                    } else if (PatchBuiltSchemaPageSize(g_settings, nextSize) &&
+                               RecreateSessionLocked(g_settings)) {
+                        g_appliedPageSize = nextSize;
+                        handled = true;
+                        Wh_Log(L"[Bridge][SetPageSize] applied page_size=%d", nextSize);
+                    }
+                }
+                break;
+            }
+
+            case ReqOp::Highlight:
+                includeCandidates = false;
+                if (g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed) &&
+                    g_rimeApi->highlight_candidate) {
+                    handled = g_rimeApi->highlight_candidate(
+                                  g_sessionId, static_cast<size_t>(req.arg1)) != 0;
+                    if (g_logVerbose.load(std::memory_order_relaxed)) {
+                        Wh_Log(L"[Bridge][Highlight] globalIndex=%u -> handled=%d",
+                               req.arg1, handled ? 1 : 0);
+                    }
+                }
+                break;
+
+            case ReqOp::LoadMore:
+                if (g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed)) {
+                    int reqMin = static_cast<int>(req.arg1);
+                    int nextLimit = g_candFetchLimit + kDefaultCandFetchLimit;
+                    if (reqMin > nextLimit) {
+                        nextLimit = reqMin;
+                    }
+                    if (nextLimit > kMaxCandFetchLimit) {
+                        nextLimit = kMaxCandFetchLimit;
+                    }
+                    g_candFetchLimit = nextLimit;
+                    handled = true;
+                    if (g_logVerbose.load(std::memory_order_relaxed)) {
+                        Wh_Log(L"[Bridge][LoadMore] limit=%d", g_candFetchLimit);
+                    }
+                }
                 break;
         }
     }
 
-    std::vector<uint8_t> resp = BuildStateResponseLocked(handled);
+    std::vector<uint8_t> resp = BuildStateResponseLocked(handled, includeCandidates);
     ReleaseSRWLockExclusive(&g_rimeLock);
     return resp;
 }
@@ -953,8 +1182,14 @@ void WhTool_ModSettingsChanged() {
                dirChanged ? 1 : 0, deployRequested ? 1 : 0);
         InitRimeEngineLocked(g_settings, deployRequested);
     } else if (schemaChanged && g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed)) {
-        g_rimeApi->select_schema(g_sessionId, g_settings.schemaId.c_str());
-        Wh_Log(L"[Bridge] Switched schema to '%s'", Utf8ToWide(g_settings.schemaId.c_str()).c_str());
+        g_appliedPageSize = 0;
+        if (g_desiredPageSize >= 1 && g_desiredPageSize <= 10 &&
+            PatchBuiltSchemaPageSize(g_settings, g_desiredPageSize)) {
+            g_appliedPageSize = g_desiredPageSize;
+        }
+        RecreateSessionLocked(g_settings);
+        Wh_Log(L"[Bridge] Switched schema to '%s' (page_size=%d)",
+               Utf8ToWide(g_settings.schemaId.c_str()).c_str(), g_appliedPageSize);
     }
     ReleaseSRWLockExclusive(&g_rimeLock);
 }

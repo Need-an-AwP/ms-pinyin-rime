@@ -1,5 +1,5 @@
-# ms-pinyin-rime patch over upstream rime-ice (no_lua_schema/rime_ice.schema.yaml)
-# Keeps upstream schema untouched; trims radical_pinyin and unbundled s2t traditionalize for minimal runtime.
+# ms-pinyin-rime patch over upstream full rime_ice.schema.yaml (with Lua enabled)
+# Keeps all Lua processors/translators/filters intact; only trims unbundled radical_pinyin and s2t traditionalize.
 patch:
   schema/dependencies:
     - melt_eng
@@ -12,10 +12,48 @@ patch:
   engine/translators:
     - punct_translator
     - script_translator
+    - lua_translator@*date_translator
+    - lua_translator@*lunar
+    - lua_translator@*uuid
     - table_translator@custom_phrase
     - table_translator@melt_eng
     - table_translator@cn_en
+    - lua_translator@*unicode
+    - lua_translator@*number_translator
+    - lua_translator@*calc_translator
+    - lua_translator@*force_gc
   engine/filters:
+    - lua_filter@*corrector
+    - lua_filter@*autocap_filter
+    - lua_filter@*v_filter
+    - lua_filter@*pin_cand_filter
+    - lua_filter@*long_word_filter
+    - lua_filter@*reduce_english_filter
     - simplifier@emoji
     - uniquifier
   recognizer/patterns/radical_lookup: null
+  pin_cand_filter:
+    - q	去 千
+    - w	我 万 往
+    - e	呃
+    - r	让 人
+    - t	他 她 它 祂
+    - y	与 于
+    - o	哦
+    - p	片 篇
+    - a	啊
+    - s	是 时 使 式
+    - d	的 地 得
+    - f	发 放 分
+    - g	个 各
+    - h	和 或
+    - j	及 将 即 既 继
+    - k	可
+    - l	了 啦 喽 嘞
+    - z	在 再 自
+    - x	想 像 向
+    - c	才 从
+    - b	吧 把 呗 百
+    - n	那 哪 拿 呐
+    - m	吗 嘛
+    - hm	后面
