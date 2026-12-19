@@ -1,0 +1,16 @@
+# Rime runtime: ignore all upstream binaries, dicts, configs, deploy outputs, userdb and logs.
+# Only track our minimal *.custom.yaml patch overlays.
+rime-runtime/*
+!rime-runtime/data/
+rime-runtime/data/*
+!rime-runtime/data/*.custom.yaml
+
+# General build / OS / editor junk
+*.exe
+*.dll
+*.pdb
+*.lib
+*.obj
+*.log
+.DS_Store
+Thumbs.db

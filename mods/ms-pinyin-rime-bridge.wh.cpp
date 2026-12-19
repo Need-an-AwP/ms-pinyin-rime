@@ -1,0 +1,1149 @@
+// ==WindhawkMod==
+// @id              ms-pinyin-rime-bridge
+// @name            微软拼音 Rime 桥接后端 (MS Pinyin Rime Bridge)
+// @description     Windhawk Tool Mod：在独立隔离进程中托管 librime (雾凇词库)，通过本机 Named Pipe 为 ms-pinyin-rime 前端 Mod 提供查词、选词与部署服务
+// @version         0.1.0
+// @author          You
+// @include         windhawk.exe
+// @compilerOptions -lshell32 -ladvapi32
+// ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+# 微软拼音 Rime 桥接后端 (`ms-pinyin-rime-bridge`)
+
+本 Mod 采用 Windhawk **Tool Mod** 模式，运行在独立的 `windhawk.exe -tool-mod` 隔离进程中：
+- 从单个绿色运行时目录（默认 `C:\Users\17904\Desktop\ms-pinyin-rime\rime-runtime`）动态加载 `bin\rime.dll`，并将 `shared_data_dir` 与 `user_data_dir` 统一指向 `data\`，不污染 `Program Files` 与 `%APPDATA%`。
+- 创建本机 Named Pipe `\\.\pipe\ms-pinyin-rime`，响应前端 Mod `ms-pinyin-rime` 的按键、选词、清空与重新部署请求。
+- 即使 Rime 引擎崩溃、脚本异常或重新部署词库耗时较长，也完全不会影响 `ctfmon.exe` 系统输入服务进程。
+
+## 使用方法
+1. 在 Windhawk 中新建 Mod，粘贴本文件并编译启用。
+2. 在 Mod **Settings** 中确认 `rimeDir` 指向你的 `rime-runtime` 目录路径。
+3. 修改配置或词库后，可在 Settings 中递增 `deployTrigger`（或直接禁用再启用本 Mod）触发重新部署。
+*/
+// ==/WindhawkModReadme==
+
+// ==WindhawkModSettings==
+/*
+- rimeDir: C:\Users\17904\Desktop\ms-pinyin-rime\rime-runtime
+  $name: Rime 绿色运行时目录
+  $description: 包含 bin\rime.dll、data\、logs\ 的单目录路径
+- schemaId: rime_ice
+  $name: 默认输入方案 ID
+  $description: 例如 rime_ice（雾凇全拼）
+- deployTrigger: 0
+  $name: 重新部署触发计数
+  $description: 修改为任意不同的整数并保存设置，即可立即触发词库重新部署
+- logVerbose: false
+  $name: 记录详细按键与候选日志
+  $description: 调试用，日常使用建议关闭
+*/
+// ==/WindhawkModSettings==
+
+#include <windhawk_utils.h>
+
+#include <windows.h>
+#include <sddl.h>
+#include <shellapi.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+// =============================================================================
+// Inlined librime 1.18.0 C API Definitions (exact ABI from rime_api.h)
+// =============================================================================
+
+extern "C" {
+
+#ifndef Bool
+#define Bool int
+#endif
+
+typedef uintptr_t RimeSessionId;
+
+#define RIME_STRUCT_INIT(Type, var) \
+    ((var).data_size = static_cast<int>(sizeof(Type) - sizeof((var).data_size)))
+#define RIME_STRUCT(Type, var) \
+    Type var = {};             \
+    RIME_STRUCT_INIT(Type, var)
+
+typedef struct rime_traits_t {
+    int data_size;
+    const char* shared_data_dir;
+    const char* user_data_dir;
+    const char* distribution_name;
+    const char* distribution_code_name;
+    const char* distribution_version;
+    const char* app_name;
+    const char** modules;
+    int min_log_level;
+    const char* log_dir;
+    const char* prebuilt_data_dir;
+    const char* staging_dir;
+} RimeTraits;
+
+typedef struct {
+    int length;
+    int cursor_pos;
+    int sel_start;
+    int sel_end;
+    char* preedit;
+} RimeComposition;
+
+typedef struct rime_candidate_t {
+    char* text;
+    char* comment;
+    void* reserved;
+} RimeCandidate;
+
+typedef struct {
+    int page_size;
+    int page_no;
+    Bool is_last_page;
+    int highlighted_candidate_index;
+    int num_candidates;
+    RimeCandidate* candidates;
+    char* select_keys;
+} RimeMenu;
+
+typedef struct rime_commit_t {
+    int data_size;
+    char* text;
+} RimeCommit;
+
+typedef struct rime_context_t {
+    int data_size;
+    RimeComposition composition;
+    RimeMenu menu;
+    char* commit_text_preview;
+    char** select_labels;
+} RimeContext;
+
+typedef struct rime_candidate_preview_t {
+    int data_size;
+    char* text_before_selection;
+    char* selected_text;
+    char* text_after_selection;
+} RimeCandidatePreview;
+
+typedef struct rime_status_t {
+    int data_size;
+    char* schema_id;
+    char* schema_name;
+    Bool is_disabled;
+    Bool is_composing;
+    Bool is_ascii_mode;
+    Bool is_full_shape;
+    Bool is_simplified;
+    Bool is_traditional;
+    Bool is_ascii_punct;
+} RimeStatus;
+
+typedef struct rime_candidate_list_iterator_t {
+    void* ptr;
+    int index;
+    RimeCandidate candidate;
+} RimeCandidateListIterator;
+
+typedef struct rime_config_t {
+    void* ptr;
+} RimeConfig;
+
+typedef struct rime_config_iterator_t {
+    void* list;
+    void* map;
+    int index;
+    const char* key;
+    const char* path;
+} RimeConfigIterator;
+
+typedef struct rime_schema_list_item_t {
+    char* schema_id;
+    char* name;
+    void* reserved;
+} RimeSchemaListItem;
+
+typedef struct rime_schema_list_t {
+    size_t size;
+    RimeSchemaListItem* list;
+} RimeSchemaList;
+
+typedef struct rime_string_slice_t {
+    const char* str;
+    size_t length;
+} RimeStringSlice;
+
+typedef void (*RimeNotificationHandler)(void* context_object,
+                                        RimeSessionId session_id,
+                                        const char* message_type,
+                                        const char* message_value);
+
+typedef struct rime_custom_api_t {
+    int data_size;
+} RimeCustomApi;
+
+typedef struct rime_module_t {
+    int data_size;
+    const char* module_name;
+    void (*initialize)(void);
+    void (*finalize)(void);
+    RimeCustomApi* (*get_api)(void);
+} RimeModule;
+
+typedef struct rime_api_t {
+    int data_size;
+    void (*setup)(RimeTraits* traits);
+    void (*set_notification_handler)(RimeNotificationHandler handler, void* context_object);
+    void (*initialize)(RimeTraits* traits);
+    void (*finalize)(void);
+    Bool (*start_maintenance)(Bool full_check);
+    Bool (*is_maintenance_mode)(void);
+    void (*join_maintenance_thread)(void);
+    void (*deployer_initialize)(RimeTraits* traits);
+    Bool (*prebuild)(void);
+    Bool (*deploy)(void);
+    Bool (*deploy_schema)(const char* schema_file);
+    Bool (*deploy_config_file)(const char* file_name, const char* version_key);
+    Bool (*sync_user_data)(void);
+    RimeSessionId (*create_session)(void);
+    Bool (*find_session)(RimeSessionId session_id);
+    Bool (*destroy_session)(RimeSessionId session_id);
+    void (*cleanup_stale_sessions)(void);
+    void (*cleanup_all_sessions)(void);
+    Bool (*process_key)(RimeSessionId session_id, int keycode, int mask);
+    Bool (*commit_composition)(RimeSessionId session_id);
+    void (*clear_composition)(RimeSessionId session_id);
+    Bool (*get_commit)(RimeSessionId session_id, RimeCommit* commit);
+    Bool (*free_commit)(RimeCommit* commit);
+    Bool (*get_context)(RimeSessionId session_id, RimeContext* context);
+    Bool (*free_context)(RimeContext* ctx);
+    Bool (*get_status)(RimeSessionId session_id, RimeStatus* status);
+    Bool (*free_status)(RimeStatus* status);
+    void (*set_option)(RimeSessionId session_id, const char* option, Bool value);
+    Bool (*get_option)(RimeSessionId session_id, const char* option);
+    void (*set_property)(RimeSessionId session_id, const char* prop, const char* value);
+    Bool (*get_property)(RimeSessionId session_id, const char* prop, char* value, size_t buffer_size);
+    Bool (*get_schema_list)(RimeSchemaList* schema_list);
+    void (*free_schema_list)(RimeSchemaList* schema_list);
+    Bool (*get_current_schema)(RimeSessionId session_id, char* schema_id, size_t buffer_size);
+    Bool (*select_schema)(RimeSessionId session_id, const char* schema_id);
+    Bool (*schema_open)(const char* schema_id, RimeConfig* config);
+    Bool (*config_open)(const char* config_id, RimeConfig* config);
+    Bool (*config_close)(RimeConfig* config);
+    Bool (*config_get_bool)(RimeConfig* config, const char* key, Bool* value);
+    Bool (*config_get_int)(RimeConfig* config, const char* key, int* value);
+    Bool (*config_get_double)(RimeConfig* config, const char* key, double* value);
+    Bool (*config_get_string)(RimeConfig* config, const char* key, char* value, size_t buffer_size);
+    const char* (*config_get_cstring)(RimeConfig* config, const char* key);
+    Bool (*config_update_signature)(RimeConfig* config, const char* signer);
+    Bool (*config_begin_map)(RimeConfigIterator* iterator, RimeConfig* config, const char* key);
+    Bool (*config_next)(RimeConfigIterator* iterator);
+    void (*config_end)(RimeConfigIterator* iterator);
+    Bool (*simulate_key_sequence)(RimeSessionId session_id, const char* key_sequence);
+    Bool (*register_module)(RimeModule* module);
+    RimeModule* (*find_module)(const char* module_name);
+    Bool (*run_task)(const char* task_name);
+    const char* (*get_shared_data_dir)(void);
+    const char* (*get_user_data_dir)(void);
+    const char* (*get_sync_dir)(void);
+    const char* (*get_user_id)(void);
+    void (*get_user_data_sync_dir)(char* dir, size_t buffer_size);
+    Bool (*config_init)(RimeConfig* config);
+    Bool (*config_load_string)(RimeConfig* config, const char* yaml);
+    Bool (*config_set_bool)(RimeConfig* config, const char* key, Bool value);
+    Bool (*config_set_int)(RimeConfig* config, const char* key, int value);
+    Bool (*config_set_double)(RimeConfig* config, const char* key, double value);
+    Bool (*config_set_string)(RimeConfig* config, const char* key, const char* value);
+    Bool (*config_get_item)(RimeConfig* config, const char* key, RimeConfig* value);
+    Bool (*config_set_item)(RimeConfig* config, const char* key, RimeConfig* value);
+    Bool (*config_clear)(RimeConfig* config, const char* key);
+    Bool (*config_create_list)(RimeConfig* config, const char* key);
+    Bool (*config_create_map)(RimeConfig* config, const char* key);
+    size_t (*config_list_size)(RimeConfig* config, const char* key);
+    Bool (*config_begin_list)(RimeConfigIterator* iterator, RimeConfig* config, const char* key);
+    const char* (*get_input)(RimeSessionId session_id);
+    size_t (*get_caret_pos)(RimeSessionId session_id);
+    Bool (*select_candidate)(RimeSessionId session_id, size_t index);
+    const char* (*get_version)(void);
+    void (*set_caret_pos)(RimeSessionId session_id, size_t caret_pos);
+    Bool (*select_candidate_on_current_page)(RimeSessionId session_id, size_t index);
+    Bool (*candidate_list_begin)(RimeSessionId session_id, RimeCandidateListIterator* iterator);
+    Bool (*candidate_list_next)(RimeCandidateListIterator* iterator);
+    void (*candidate_list_end)(RimeCandidateListIterator* iterator);
+    Bool (*user_config_open)(const char* config_id, RimeConfig* config);
+    Bool (*candidate_list_from_index)(RimeSessionId session_id, RimeCandidateListIterator* iterator, int index);
+    const char* (*get_prebuilt_data_dir)(void);
+    const char* (*get_staging_dir)(void);
+    void (*commit_proto)(RimeSessionId session_id, void* commit_builder);
+    void (*context_proto)(RimeSessionId session_id, void* context_builder);
+    void (*status_proto)(RimeSessionId session_id, void* status_builder);
+    const char* (*get_state_label)(RimeSessionId session_id, const char* option_name, Bool state);
+    Bool (*delete_candidate)(RimeSessionId session_id, size_t index);
+    Bool (*delete_candidate_on_current_page)(RimeSessionId session_id, size_t index);
+    RimeStringSlice (*get_state_label_abbreviated)(RimeSessionId session_id, const char* option_name, Bool state, Bool abbreviated);
+    Bool (*set_input)(RimeSessionId session_id, const char* input);
+    void (*get_shared_data_dir_s)(char* dir, size_t buffer_size);
+    void (*get_user_data_dir_s)(char* dir, size_t buffer_size);
+    void (*get_prebuilt_data_dir_s)(char* dir, size_t buffer_size);
+    void (*get_staging_dir_s)(char* dir, size_t buffer_size);
+    void (*get_sync_dir_s)(char* dir, size_t buffer_size);
+    Bool (*highlight_candidate)(RimeSessionId session_id, size_t index);
+    Bool (*highlight_candidate_on_current_page)(RimeSessionId session_id, size_t index);
+    Bool (*change_page)(RimeSessionId session_id, Bool backward);
+    Bool (*get_candidate_preview)(RimeSessionId session_id, RimeCandidatePreview* preview);
+    Bool (*free_candidate_preview)(RimeCandidatePreview* preview);
+} RimeApi;
+
+}  // extern "C"
+
+// =============================================================================
+// Shared IPC Binary Protocol (shared verbatim with ms-pinyin-rime.wh.cpp)
+// =============================================================================
+
+namespace {
+
+constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\ms-pinyin-rime";
+constexpr uint32_t kProtoMagic = 0x52494D45;  // 'RIME'
+constexpr uint32_t kProtoVersion = 1;
+
+enum class ReqOp : uint32_t {
+    Ping = 1,
+    Key = 2,
+    Select = 3,
+    Clear = 4,
+    Deploy = 5,
+};
+
+enum RespFlags : uint32_t {
+    kRespHandled = 1u << 0,
+    kRespComposing = 1u << 1,
+    kRespAscii = 1u << 2,
+    kRespLastPage = 1u << 3,
+    kRespReady = 1u << 4,
+};
+
+#pragma pack(push, 1)
+struct BridgeRequest {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t op;
+    uint32_t arg1;  // Key: keysym | Select: 0-based index on current page
+    uint32_t arg2;  // Key: rime modifier mask
+    uint32_t arg3;  // Key: Windows VK (debug/info)
+};
+
+struct BridgeResponseHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t flags;
+    int32_t pageNo;
+    int32_t pageSize;
+    int32_t highlighted;
+    int32_t caretPos;
+    uint32_t candCount;
+    uint32_t commitBytes;
+    uint32_t preeditBytes;
+};
+
+struct BridgeCandHeader {
+    uint32_t textBytes;
+    uint32_t commentBytes;
+};
+#pragma pack(pop)
+
+// =============================================================================
+// Helpers
+// =============================================================================
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) {
+        return {};
+    }
+    int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                  nullptr, 0, nullptr, nullptr);
+    if (len <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                        out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Utf8ToWide(const char* s) {
+    if (!s || !*s) {
+        return {};
+    }
+    int len = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (len <= 1) {
+        return {};
+    }
+    std::wstring out(static_cast<size_t>(len - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), len);
+    return out;
+}
+
+std::wstring TrimTrailingSlashes(std::wstring path) {
+    while (!path.empty() && (path.back() == L'\\' || path.back() == L'/')) {
+        path.pop_back();
+    }
+    return path;
+}
+
+// =============================================================================
+// Settings & Global State
+// =============================================================================
+
+struct BridgeSettings {
+    std::wstring rimeDir;
+    std::string schemaId;
+    int deployTrigger = 0;
+    bool logVerbose = false;
+};
+
+SRWLOCK g_rimeLock = SRWLOCK_INIT;
+BridgeSettings g_settings;
+std::atomic<bool> g_logVerbose{false};
+std::atomic<bool> g_stopRequested{false};
+HANDLE g_stopEvent = nullptr;
+HANDLE g_serverThread = nullptr;
+
+HMODULE g_hRimeDll = nullptr;
+RimeApi* g_rimeApi = nullptr;
+RimeSessionId g_sessionId = 0;
+std::atomic<bool> g_rimeReady{false};
+bool g_setupCalled = false;
+
+std::string g_dataDirUtf8;
+std::string g_logDirUtf8;
+
+void RimeNotificationCallback(void* /*context_object*/,
+                              RimeSessionId sessionId,
+                              const char* messageType,
+                              const char* messageValue) {
+    Wh_Log(L"[Rime][Notify] sid=%llu type=%s value=%s",
+           static_cast<unsigned long long>(sessionId),
+           Utf8ToWide(messageType).c_str(),
+           Utf8ToWide(messageValue).c_str());
+}
+
+BridgeSettings ReadBridgeSettings() {
+    BridgeSettings s;
+    PCWSTR rawDir = Wh_GetStringSetting(L"rimeDir");
+    if (rawDir && *rawDir) {
+        s.rimeDir = TrimTrailingSlashes(rawDir);
+    } else {
+        s.rimeDir = L"C:\\Users\\17904\\Desktop\\ms-pinyin-rime\\rime-runtime";
+    }
+    Wh_FreeStringSetting(rawDir);
+
+    PCWSTR rawSchema = Wh_GetStringSetting(L"schemaId");
+    if (rawSchema && *rawSchema) {
+        s.schemaId = WideToUtf8(rawSchema);
+    } else {
+        s.schemaId = "rime_ice";
+    }
+    Wh_FreeStringSetting(rawSchema);
+
+    s.deployTrigger = Wh_GetIntSetting(L"deployTrigger");
+    s.logVerbose = Wh_GetIntSetting(L"logVerbose") != 0;
+    return s;
+}
+
+bool InitRimeEngineLocked(const BridgeSettings& cfg, bool fullDeploy) {
+    g_rimeReady.store(false, std::memory_order_release);
+
+#ifdef _WIN64
+    constexpr wchar_t kArchDir[] = L"x64";
+#else
+    constexpr wchar_t kArchDir[] = L"x86";
+#endif
+    std::wstring binDir = cfg.rimeDir + L"\\bin\\" + kArchDir;
+    std::wstring dllPath = binDir + L"\\rime.dll";
+    if (GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        binDir = cfg.rimeDir + L"\\bin";
+        dllPath = binDir + L"\\rime.dll";
+    }
+    std::wstring dataDir = cfg.rimeDir + L"\\data";
+    std::wstring logDir = cfg.rimeDir + L"\\logs";
+
+    CreateDirectoryW(logDir.c_str(), nullptr);
+
+    if (!g_hRimeDll) {
+        SetDllDirectoryW(binDir.c_str());
+        g_hRimeDll = LoadLibraryW(dllPath.c_str());
+        if (!g_hRimeDll) {
+            Wh_Log(L"[Rime] LoadLibraryW failed (%s): '%s' err=%lu",
+                   kArchDir, dllPath.c_str(), GetLastError());
+            return false;
+        }
+        using RimeGetApi_t = RimeApi* (*)();
+        auto getApi = reinterpret_cast<RimeGetApi_t>(GetProcAddress(g_hRimeDll, "rime_get_api"));
+        if (!getApi) {
+            Wh_Log(L"[Rime] GetProcAddress(rime_get_api) failed err=%lu", GetLastError());
+            return false;
+        }
+        g_rimeApi = getApi();
+        if (!g_rimeApi) {
+            Wh_Log(L"[Rime] rime_get_api() returned null");
+            return false;
+        }
+        Wh_Log(L"[Rime] Loaded (%s) '%s' version=%s",
+               kArchDir,
+               dllPath.c_str(),
+               Utf8ToWide(g_rimeApi->get_version ? g_rimeApi->get_version() : "unknown").c_str());
+    }
+
+    if (g_sessionId && g_rimeApi->destroy_session) {
+        g_rimeApi->destroy_session(g_sessionId);
+        g_sessionId = 0;
+    }
+    if (g_setupCalled && g_rimeApi->finalize) {
+        g_rimeApi->finalize();
+    }
+
+    g_dataDirUtf8 = WideToUtf8(dataDir);
+    g_logDirUtf8 = WideToUtf8(logDir);
+
+    RIME_STRUCT(RimeTraits, traits);
+    traits.shared_data_dir = g_dataDirUtf8.c_str();
+    traits.user_data_dir = g_dataDirUtf8.c_str();
+    traits.log_dir = g_logDirUtf8.c_str();
+    traits.distribution_name = "ms-pinyin-rime";
+    traits.distribution_code_name = "ms-pinyin-rime";
+    traits.distribution_version = "0.1.0";
+    traits.app_name = "rime.ms-pinyin-rime";
+
+    if (!g_setupCalled) {
+        g_rimeApi->setup(&traits);
+        g_setupCalled = true;
+    }
+    if (g_rimeApi->set_notification_handler) {
+        g_rimeApi->set_notification_handler(RimeNotificationCallback, nullptr);
+    }
+
+    g_rimeApi->initialize(&traits);
+    if (fullDeploy && g_rimeApi->start_maintenance) {
+        Wh_Log(L"[Rime] Starting full maintenance/deploy...");
+        g_rimeApi->start_maintenance(1);
+        if (g_rimeApi->join_maintenance_thread) {
+            g_rimeApi->join_maintenance_thread();
+        }
+        Wh_Log(L"[Rime] Maintenance/deploy finished.");
+    }
+
+    g_sessionId = g_rimeApi->create_session();
+    if (!g_sessionId) {
+        Wh_Log(L"[Rime] create_session() failed");
+        return false;
+    }
+
+    if (!cfg.schemaId.empty() && g_rimeApi->select_schema) {
+        Bool selOk = g_rimeApi->select_schema(g_sessionId, cfg.schemaId.c_str());
+        Wh_Log(L"[Rime] select_schema('%s') -> %d", Utf8ToWide(cfg.schemaId.c_str()).c_str(), selOk);
+    }
+    // Always keep Rime in Chinese mode; English bypass is managed by the frontend.
+    if (g_rimeApi->set_option) {
+        g_rimeApi->set_option(g_sessionId, "ascii_mode", 0);
+    }
+
+    g_rimeReady.store(true, std::memory_order_release);
+    Wh_Log(L"[Rime] Engine ready (sid=%llu dataDir='%s')",
+           static_cast<unsigned long long>(g_sessionId),
+           dataDir.c_str());
+    return true;
+}
+
+void ShutdownRimeEngineLocked() {
+    g_rimeReady.store(false, std::memory_order_release);
+    if (g_rimeApi) {
+        if (g_sessionId && g_rimeApi->destroy_session) {
+            g_rimeApi->destroy_session(g_sessionId);
+            g_sessionId = 0;
+        }
+        if (g_setupCalled && g_rimeApi->finalize) {
+            g_rimeApi->finalize();
+        }
+    }
+}
+
+void AppendBytes(std::vector<uint8_t>& buf, const void* data, size_t len) {
+    if (len == 0) {
+        return;
+    }
+    const auto* p = reinterpret_cast<const uint8_t*>(data);
+    buf.insert(buf.end(), p, p + len);
+}
+
+std::vector<uint8_t> BuildStateResponseLocked(bool handled) {
+    std::string commitText;
+    std::string preeditText;
+    struct CandEntry {
+        std::string text;
+        std::string comment;
+    };
+    std::vector<CandEntry> cands;
+
+    BridgeResponseHeader hdr{};
+    hdr.magic = kProtoMagic;
+    hdr.version = kProtoVersion;
+    hdr.flags = (handled ? static_cast<uint32_t>(kRespHandled) : 0u) |
+                (g_rimeReady.load(std::memory_order_relaxed) ? static_cast<uint32_t>(kRespReady) : 0u);
+
+    if (g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed)) {
+        RIME_STRUCT(RimeCommit, commit);
+        if (g_rimeApi->get_commit(g_sessionId, &commit)) {
+            if (commit.text) {
+                commitText = commit.text;
+            }
+            g_rimeApi->free_commit(&commit);
+        }
+
+        RIME_STRUCT(RimeContext, ctx);
+        if (g_rimeApi->get_context(g_sessionId, &ctx)) {
+            if (ctx.composition.preedit) {
+                preeditText = ctx.composition.preedit;
+            }
+            hdr.caretPos = ctx.composition.cursor_pos;
+            hdr.pageNo = ctx.menu.page_no;
+            hdr.pageSize = ctx.menu.page_size;
+            hdr.highlighted = ctx.menu.highlighted_candidate_index;
+            if (ctx.menu.is_last_page) {
+                hdr.flags |= kRespLastPage;
+            }
+            int count = ctx.menu.num_candidates;
+            if (count > 0 && ctx.menu.candidates) {
+                cands.reserve(static_cast<size_t>(count));
+                for (int i = 0; i < count; ++i) {
+                    CandEntry e;
+                    if (ctx.menu.candidates[i].text) {
+                        e.text = ctx.menu.candidates[i].text;
+                    }
+                    if (ctx.menu.candidates[i].comment) {
+                        e.comment = ctx.menu.candidates[i].comment;
+                    }
+                    cands.push_back(std::move(e));
+                }
+            }
+            g_rimeApi->free_context(&ctx);
+        }
+
+        RIME_STRUCT(RimeStatus, status);
+        if (g_rimeApi->get_status(g_sessionId, &status)) {
+            if (status.is_composing) {
+                hdr.flags |= kRespComposing;
+            }
+            if (status.is_ascii_mode) {
+                hdr.flags |= kRespAscii;
+            }
+            g_rimeApi->free_status(&status);
+        }
+    }
+
+    hdr.candCount = static_cast<uint32_t>(cands.size());
+    hdr.commitBytes = static_cast<uint32_t>(commitText.size());
+    hdr.preeditBytes = static_cast<uint32_t>(preeditText.size());
+
+    std::vector<uint8_t> body;
+    body.reserve(sizeof(hdr) + commitText.size() + preeditText.size() + cands.size() * 24);
+    AppendBytes(body, &hdr, sizeof(hdr));
+    AppendBytes(body, commitText.data(), commitText.size());
+    AppendBytes(body, preeditText.data(), preeditText.size());
+    for (const auto& c : cands) {
+        BridgeCandHeader ch{
+            static_cast<uint32_t>(c.text.size()),
+            static_cast<uint32_t>(c.comment.size()),
+        };
+        AppendBytes(body, &ch, sizeof(ch));
+        AppendBytes(body, c.text.data(), c.text.size());
+        AppendBytes(body, c.comment.data(), c.comment.size());
+    }
+
+    // Prepend 4-byte total body length
+    std::vector<uint8_t> frame;
+    frame.reserve(sizeof(uint32_t) + body.size());
+    uint32_t totalLen = static_cast<uint32_t>(body.size());
+    AppendBytes(frame, &totalLen, sizeof(totalLen));
+    AppendBytes(frame, body.data(), body.size());
+    return frame;
+}
+
+std::vector<uint8_t> HandleBridgeRequest(const BridgeRequest& req) {
+    AcquireSRWLockExclusive(&g_rimeLock);
+
+    bool handled = false;
+    if (req.magic == kProtoMagic && req.version == kProtoVersion) {
+        switch (static_cast<ReqOp>(req.op)) {
+            case ReqOp::Ping:
+                handled = true;
+                break;
+
+            case ReqOp::Key:
+                if (g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed)) {
+                    handled = g_rimeApi->process_key(
+                                  g_sessionId,
+                                  static_cast<int>(req.arg1),
+                                  static_cast<int>(req.arg2)) != 0;
+                    if (g_logVerbose.load(std::memory_order_relaxed)) {
+                        Wh_Log(L"[Bridge][Key] vk=0x%02X keysym=0x%X mask=0x%X -> handled=%d",
+                               req.arg3, req.arg1, req.arg2, handled ? 1 : 0);
+                    }
+                }
+                break;
+
+            case ReqOp::Select:
+                if (g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed) &&
+                    g_rimeApi->select_candidate_on_current_page) {
+                    handled = g_rimeApi->select_candidate_on_current_page(
+                                  g_sessionId, static_cast<size_t>(req.arg1)) != 0;
+                    if (g_logVerbose.load(std::memory_order_relaxed)) {
+                        Wh_Log(L"[Bridge][Select] index=%u -> handled=%d",
+                               req.arg1, handled ? 1 : 0);
+                    }
+                }
+                break;
+
+            case ReqOp::Clear:
+                if (g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed)) {
+                    g_rimeApi->clear_composition(g_sessionId);
+                    handled = true;
+                    if (g_logVerbose.load(std::memory_order_relaxed)) {
+                        Wh_Log(L"[Bridge][Clear]");
+                    }
+                }
+                break;
+
+            case ReqOp::Deploy:
+                handled = InitRimeEngineLocked(g_settings, true);
+                break;
+        }
+    }
+
+    std::vector<uint8_t> resp = BuildStateResponseLocked(handled);
+    ReleaseSRWLockExclusive(&g_rimeLock);
+    return resp;
+}
+
+// =============================================================================
+// Overlapped Named Pipe I/O Helpers
+// =============================================================================
+
+bool ReadExactOverlapped(HANDLE hPipe, void* dst, DWORD len, HANDLE hIoEvent) {
+    auto* ptr = reinterpret_cast<uint8_t*>(dst);
+    DWORD total = 0;
+    while (total < len) {
+        if (g_stopRequested.load(std::memory_order_acquire)) {
+            return false;
+        }
+        ResetEvent(hIoEvent);
+        OVERLAPPED ov{};
+        ov.hEvent = hIoEvent;
+        DWORD got = 0;
+        BOOL ok = ReadFile(hPipe, ptr + total, len - total, &got, &ov);
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                HANDLE waits[2] = {hIoEvent, g_stopEvent};
+                DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (wr != WAIT_OBJECT_0) {
+                    CancelIoEx(hPipe, &ov);
+                    return false;
+                }
+                if (!GetOverlappedResult(hPipe, &ov, &got, FALSE)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        if (got == 0) {
+            return false;
+        }
+        total += got;
+    }
+    return true;
+}
+
+bool WriteExactOverlapped(HANDLE hPipe, const void* src, DWORD len, HANDLE hIoEvent) {
+    const auto* ptr = reinterpret_cast<const uint8_t*>(src);
+    DWORD total = 0;
+    while (total < len) {
+        if (g_stopRequested.load(std::memory_order_acquire)) {
+            return false;
+        }
+        ResetEvent(hIoEvent);
+        OVERLAPPED ov{};
+        ov.hEvent = hIoEvent;
+        DWORD written = 0;
+        BOOL ok = WriteFile(hPipe, ptr + total, len - total, &written, &ov);
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                HANDLE waits[2] = {hIoEvent, g_stopEvent};
+                DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (wr != WAIT_OBJECT_0) {
+                    CancelIoEx(hPipe, &ov);
+                    return false;
+                }
+                if (!GetOverlappedResult(hPipe, &ov, &written, FALSE)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        if (written == 0) {
+            return false;
+        }
+        total += written;
+    }
+    return true;
+}
+
+HANDLE CreateBridgePipeInstance() {
+    PSECURITY_DESCRIPTOR pSd = nullptr;
+    // Allow Authenticated Users R/W + Low Mandatory Level so ctfmon.exe (High IL / UIAccess)
+    // and normal user processes can all connect cleanly.
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GRGW;;;AU)S:(ML;;NW;;;LW)", SDDL_REVISION_1, &pSd, nullptr)) {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GRGW;;;AU)", SDDL_REVISION_1, &pSd, nullptr);
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = pSd;
+    sa.bInheritHandle = FALSE;
+
+    HANDLE hPipe = CreateNamedPipeW(
+        kPipeName,
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        4,
+        65536,
+        65536,
+        0,
+        pSd ? &sa : nullptr);
+
+    if (pSd) {
+        LocalFree(pSd);
+    }
+    return hPipe;
+}
+
+DWORD WINAPI PipeServerThreadProc(LPVOID /*param*/) {
+    Wh_Log(L"[Bridge] Server thread started (PID=%lu)", GetCurrentProcessId());
+
+    // Initialize Rime on the worker thread so WhTool_ModInit never blocks Windhawk startup.
+    AcquireSRWLockExclusive(&g_rimeLock);
+    InitRimeEngineLocked(g_settings, false);
+    ReleaseSRWLockExclusive(&g_rimeLock);
+
+    HANDLE hIoEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hIoEvent) {
+        Wh_Log(L"[Bridge] CreateEventW failed err=%lu", GetLastError());
+        return 1;
+    }
+
+    while (!g_stopRequested.load(std::memory_order_acquire)) {
+        HANDLE hPipe = CreateBridgePipeInstance();
+        if (hPipe == INVALID_HANDLE_VALUE) {
+            Wh_Log(L"[Bridge] CreateNamedPipeW failed err=%lu", GetLastError());
+            WaitForSingleObject(g_stopEvent, 1000);
+            continue;
+        }
+
+        ResetEvent(hIoEvent);
+        OVERLAPPED ov{};
+        ov.hEvent = hIoEvent;
+        BOOL connected = ConnectNamedPipe(hPipe, &ov);
+        if (!connected) {
+            DWORD err = GetLastError();
+            if (err == ERROR_PIPE_CONNECTED) {
+                connected = TRUE;
+            } else if (err == ERROR_IO_PENDING) {
+                HANDLE waits[2] = {hIoEvent, g_stopEvent};
+                DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (wr == WAIT_OBJECT_0) {
+                    DWORD dummy = 0;
+                    connected = GetOverlappedResult(hPipe, &ov, &dummy, FALSE);
+                } else {
+                    CancelIoEx(hPipe, &ov);
+                    CloseHandle(hPipe);
+                    break;
+                }
+            }
+        }
+
+        if (connected) {
+            Wh_Log(L"[Bridge] Client connected");
+            while (!g_stopRequested.load(std::memory_order_acquire)) {
+                BridgeRequest req{};
+                if (!ReadExactOverlapped(hPipe, &req, sizeof(req), hIoEvent)) {
+                    break;
+                }
+                std::vector<uint8_t> resp = HandleBridgeRequest(req);
+                if (!WriteExactOverlapped(hPipe, resp.data(), static_cast<DWORD>(resp.size()), hIoEvent)) {
+                    break;
+                }
+            }
+            Wh_Log(L"[Bridge] Client disconnected");
+            DisconnectNamedPipe(hPipe);
+        }
+
+        CloseHandle(hPipe);
+    }
+
+    CloseHandle(hIoEvent);
+
+    AcquireSRWLockExclusive(&g_rimeLock);
+    ShutdownRimeEngineLocked();
+    ReleaseSRWLockExclusive(&g_rimeLock);
+
+    Wh_Log(L"[Bridge] Server thread exited cleanly");
+    return 0;
+}
+
+}  // namespace
+
+// =============================================================================
+// Windhawk Tool Mod Callbacks
+// =============================================================================
+
+BOOL WhTool_ModInit() {
+    Wh_Log(L"[Bridge] WhTool_ModInit (PID=%lu)", GetCurrentProcessId());
+    g_settings = ReadBridgeSettings();
+    g_logVerbose.store(g_settings.logVerbose, std::memory_order_relaxed);
+    g_stopRequested.store(false, std::memory_order_release);
+
+    g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_stopEvent) {
+        Wh_Log(L"[Bridge] CreateEventW(stop) failed err=%lu", GetLastError());
+        return FALSE;
+    }
+
+    g_serverThread = CreateThread(nullptr, 0, PipeServerThreadProc, nullptr, 0, nullptr);
+    if (!g_serverThread) {
+        Wh_Log(L"[Bridge] CreateThread failed err=%lu", GetLastError());
+        CloseHandle(g_stopEvent);
+        g_stopEvent = nullptr;
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+void WhTool_ModSettingsChanged() {
+    BridgeSettings next = ReadBridgeSettings();
+    g_logVerbose.store(next.logVerbose, std::memory_order_relaxed);
+
+    AcquireSRWLockExclusive(&g_rimeLock);
+    bool dirChanged = (next.rimeDir != g_settings.rimeDir);
+    bool schemaChanged = (next.schemaId != g_settings.schemaId);
+    bool deployRequested = (next.deployTrigger != g_settings.deployTrigger);
+    g_settings = next;
+
+    if (dirChanged || deployRequested) {
+        Wh_Log(L"[Bridge] Settings changed (dirChanged=%d deploy=%d), reinitializing Rime",
+               dirChanged ? 1 : 0, deployRequested ? 1 : 0);
+        InitRimeEngineLocked(g_settings, deployRequested);
+    } else if (schemaChanged && g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed)) {
+        g_rimeApi->select_schema(g_sessionId, g_settings.schemaId.c_str());
+        Wh_Log(L"[Bridge] Switched schema to '%s'", Utf8ToWide(g_settings.schemaId.c_str()).c_str());
+    }
+    ReleaseSRWLockExclusive(&g_rimeLock);
+}
+
+void WhTool_ModUninit() {
+    Wh_Log(L"[Bridge] WhTool_ModUninit");
+    g_stopRequested.store(true, std::memory_order_release);
+    if (g_stopEvent) {
+        SetEvent(g_stopEvent);
+    }
+    if (g_serverThread) {
+        WaitForSingleObject(g_serverThread, 3000);
+        CloseHandle(g_serverThread);
+        g_serverThread = nullptr;
+    }
+    if (g_stopEvent) {
+        CloseHandle(g_stopEvent);
+        g_stopEvent = nullptr;
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Windhawk tool mod implementation for mods which don't need to inject to other
+// processes or hook other functions. Context:
+// https://github.com/ramensoftware/windhawk/wiki/Mods-as-tools:-Running-mods-in-a-dedicated-process
+//
+// The mod will load and run in a dedicated windhawk.exe process.
+
+bool g_isToolModProcessLauncher;
+HANDLE g_toolModProcessMutex;
+
+void WINAPI EntryPoint_Hook() {
+    Wh_Log(L">");
+    ExitThread(0);
+}
+
+BOOL Wh_ModInit() {
+    DWORD sessionId;
+    if (ProcessIdToSessionId(GetCurrentProcessId(), &sessionId) &&
+        sessionId == 0) {
+        return FALSE;
+    }
+
+    bool isExcluded = false;
+    bool isToolModProcess = false;
+    bool isCurrentToolModProcess = false;
+    int argc;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLine(), &argc);
+    if (!argv) {
+        Wh_Log(L"CommandLineToArgvW failed");
+        return FALSE;
+    }
+
+    for (int i = 1; i < argc; i++) {
+        if (wcscmp(argv[i], L"-service") == 0 ||
+            wcscmp(argv[i], L"-service-start") == 0 ||
+            wcscmp(argv[i], L"-service-stop") == 0) {
+            isExcluded = true;
+            break;
+        }
+    }
+
+    for (int i = 1; i < argc - 1; i++) {
+        if (wcscmp(argv[i], L"-tool-mod") == 0) {
+            isToolModProcess = true;
+            if (wcscmp(argv[i + 1], WH_MOD_ID) == 0) {
+                isCurrentToolModProcess = true;
+            }
+            break;
+        }
+    }
+
+    LocalFree(argv);
+
+    if (isExcluded) {
+        return FALSE;
+    }
+
+    if (isCurrentToolModProcess) {
+        g_toolModProcessMutex =
+            CreateMutex(nullptr, TRUE, L"windhawk-tool-mod_" WH_MOD_ID);
+        if (!g_toolModProcessMutex) {
+            Wh_Log(L"CreateMutex failed");
+            ExitProcess(1);
+        }
+
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            Wh_Log(L"Tool mod already running (%s)", WH_MOD_ID);
+            ExitProcess(1);
+        }
+
+        if (!WhTool_ModInit()) {
+            ExitProcess(1);
+        }
+
+        IMAGE_DOS_HEADER* dosHeader =
+            (IMAGE_DOS_HEADER*)GetModuleHandle(nullptr);
+        IMAGE_NT_HEADERS* ntHeaders =
+            (IMAGE_NT_HEADERS*)((BYTE*)dosHeader + dosHeader->e_lfanew);
+
+        DWORD entryPointRVA = ntHeaders->OptionalHeader.AddressOfEntryPoint;
+        void* entryPoint = (BYTE*)dosHeader + entryPointRVA;
+
+        Wh_SetFunctionHook(entryPoint, (void*)EntryPoint_Hook, nullptr);
+        return TRUE;
+    }
+
+    if (isToolModProcess) {
+        return FALSE;
+    }
+
+    g_isToolModProcessLauncher = true;
+    return TRUE;
+}
+
+void Wh_ModAfterInit() {
+    if (!g_isToolModProcessLauncher) {
+        return;
+    }
+
+    WCHAR currentProcessPath[MAX_PATH];
+    switch (GetModuleFileName(nullptr, currentProcessPath,
+                              ARRAYSIZE(currentProcessPath))) {
+        case 0:
+        case ARRAYSIZE(currentProcessPath):
+            Wh_Log(L"GetModuleFileName failed");
+            return;
+    }
+
+    WCHAR
+    commandLine[MAX_PATH + 2 +
+                (sizeof(L" -tool-mod \"" WH_MOD_ID "\"") / sizeof(WCHAR)) - 1];
+    swprintf_s(commandLine, L"\"%s\" -tool-mod \"%s\"", currentProcessPath,
+               WH_MOD_ID);
+
+    HMODULE kernelModule = GetModuleHandle(L"kernelbase.dll");
+    if (!kernelModule) {
+        kernelModule = GetModuleHandle(L"kernel32.dll");
+        if (!kernelModule) {
+            Wh_Log(L"No kernelbase.dll/kernel32.dll");
+            return;
+        }
+    }
+
+    using CreateProcessInternalW_t = BOOL(WINAPI*)(
+        HANDLE hUserToken, LPCWSTR lpApplicationName, LPWSTR lpCommandLine,
+        LPSECURITY_ATTRIBUTES lpProcessAttributes,
+        LPSECURITY_ATTRIBUTES lpThreadAttributes, WINBOOL bInheritHandles,
+        DWORD dwCreationFlags, LPVOID lpEnvironment, LPCWSTR lpCurrentDirectory,
+        LPSTARTUPINFOW lpStartupInfo,
+        LPPROCESS_INFORMATION lpProcessInformation,
+        PHANDLE hRestrictedUserToken);
+    CreateProcessInternalW_t pCreateProcessInternalW =
+        (CreateProcessInternalW_t)GetProcAddress(kernelModule,
+                                                 "CreateProcessInternalW");
+    if (!pCreateProcessInternalW) {
+        Wh_Log(L"No CreateProcessInternalW");
+        return;
+    }
+
+    STARTUPINFO si{
+        .cb = sizeof(STARTUPINFO),
+        .dwFlags = STARTF_FORCEOFFFEEDBACK,
+    };
+    PROCESS_INFORMATION pi;
+    if (!pCreateProcessInternalW(nullptr, currentProcessPath, commandLine,
+                                 nullptr, nullptr, FALSE, NORMAL_PRIORITY_CLASS,
+                                 nullptr, nullptr, &si, &pi, nullptr)) {
+        Wh_Log(L"CreateProcess failed");
+        return;
+    }
+
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+}
+
+void Wh_ModSettingsChanged() {
+    if (g_isToolModProcessLauncher) {
+        return;
+    }
+
+    WhTool_ModSettingsChanged();
+}
+
+void Wh_ModUninit() {
+    if (g_isToolModProcessLauncher) {
+        return;
+    }
+
+    WhTool_ModUninit();
+    ExitProcess(0);
+}

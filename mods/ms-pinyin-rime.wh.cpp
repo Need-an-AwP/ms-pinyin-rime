@@ -1,0 +1,1452 @@
+// ==WindhawkMod==
+// @id              ms-pinyin-rime
+// @name            微软拼音 Rime 前端外壳 (MS Pinyin Rime Frontend)
+// @description     注入 ctfmon.exe (InputService.dll)，绕过微软拼音原生引擎，通过本机 Named Pipe 接入 ms-pinyin-rime-bridge (librime/雾凇词库) 并驱动原生 Win11 候选窗与 TSF3 上屏
+// @version         0.1.0
+// @author          You
+// @include         ctfmon.exe
+// ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+# 微软拼音 Rime 前端外壳 (`ms-pinyin-rime`)
+
+本 Mod 仅注入系统输入服务进程 `ctfmon.exe`（`InputService.dll`），作为极薄前端壳子：
+- 拦截 `InputMethodHostTSF3::OnKeyDown` / `OnKeyUp`，将按键转发给隔离进程中的后端 Tool Mod `ms-pinyin-rime-bridge`（`\\.\pipe\ms-pinyin-rime`）。
+- 收到 Rime 返回的上屏文本、预编辑串与候选词后，直接驱动 `EditBufferClientTSF3` 与 Win11 原生 `CandidateClient` 渲染候选框，并支持鼠标点击选词。
+- **优雅降级（Fail-Open）**：若后端未启动、崩溃或单次请求超时（默认 `150ms`），自动静默放行给原生微软拼音，永不锁死键盘。
+
+## 使用方法
+1. 先安装并启用后端 Mod `ms-pinyin-rime-bridge`。
+2. 在 Windhawk 中新建 Mod，粘贴本文件并编译启用。
+3. 在任务管理器中结束 **`CTF 加载程序`（`ctfmon.exe`）**，等待系统自动重启完成注入。
+4. 切换到微软拼音中文模式即可直接体验雾凇词库。
+*/
+// ==/WindhawkModReadme==
+
+// ==WindhawkModSettings==
+/*
+- enabled: true
+  $name: 启用 Rime 接管
+  $description: 关闭后立即直通原生微软拼音，无需重启 ctfmon.exe
+- pipeTimeoutMs: 150
+  $name: 后端通信超时阈值 (毫秒)
+  $description: 超过该时间未收到后端响应时自动熔断并降级回原生微软拼音
+- shiftToggleAscii: true
+  $name: 单按 Shift 同步切换中英直通
+  $description: 非组字状态下轻按 Shift 时同步切换英文直通模式（与任务栏中/英图标保持一致）
+- showComments: false
+  $name: 显示候选词附注 (Comment)
+  $description: 若 Rime 候选带 comment，拼接显示在候选文本后
+- logVerbose: false
+  $name: 记录详细调试日志
+  $description: 调试用，日常使用建议关闭
+*/
+// ==/WindhawkModSettings==
+
+#include <windhawk_utils.h>
+
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <cwchar>
+#include <string>
+#include <vector>
+
+namespace {
+
+#ifdef _WIN64
+#define WH_THISCALL __cdecl
+#define THIS_DECL void* pThis
+#define THIS_DECL_COMMA void* pThis,
+#define THIS_PASS pThis
+#define THIS_PASS_COMMA pThis,
+#else
+#define WH_THISCALL __fastcall
+#define THIS_DECL void* pThis, void*
+#define THIS_DECL_COMMA void* pThis, void*,
+#define THIS_PASS pThis, nullptr
+#define THIS_PASS_COMMA pThis, nullptr,
+#endif
+
+// =============================================================================
+// Shared IPC Binary Protocol (exact match with ms-pinyin-rime-bridge.wh.cpp)
+// =============================================================================
+
+constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\ms-pinyin-rime";
+constexpr uint32_t kProtoMagic = 0x52494D45;  // 'RIME'
+constexpr uint32_t kProtoVersion = 1;
+
+enum class ReqOp : uint32_t {
+    Ping = 1,
+    Key = 2,
+    Select = 3,
+    Clear = 4,
+    Deploy = 5,
+};
+
+enum RespFlags : uint32_t {
+    kRespHandled = 1u << 0,
+    kRespComposing = 1u << 1,
+    kRespAscii = 1u << 2,
+    kRespLastPage = 1u << 3,
+    kRespReady = 1u << 4,
+};
+
+#pragma pack(push, 1)
+struct BridgeRequest {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t op;
+    uint32_t arg1;
+    uint32_t arg2;
+    uint32_t arg3;
+};
+
+struct BridgeResponseHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t flags;
+    int32_t pageNo;
+    int32_t pageSize;
+    int32_t highlighted;
+    int32_t caretPos;
+    uint32_t candCount;
+    uint32_t commitBytes;
+    uint32_t preeditBytes;
+};
+
+struct BridgeCandHeader {
+    uint32_t textBytes;
+    uint32_t commentBytes;
+};
+#pragma pack(pop)
+
+struct ParsedCandidate {
+    std::wstring text;
+    std::wstring comment;
+};
+
+struct ParsedResponse {
+    bool valid = false;
+    bool handled = false;
+    bool isComposing = false;
+    bool isAscii = false;
+    bool isLastPage = false;
+    bool isReady = false;
+    int32_t pageNo = 0;
+    int32_t pageSize = 5;
+    int32_t highlighted = 0;
+    int32_t caretPos = 0;
+    std::wstring commit;
+    std::wstring preedit;
+    std::vector<ParsedCandidate> candidates;
+};
+
+// =============================================================================
+// Settings & Global State
+// =============================================================================
+
+struct FrontendSettings {
+    std::atomic<bool> enabled{true};
+    std::atomic<uint32_t> pipeTimeoutMs{150};
+    std::atomic<bool> shiftToggleAscii{true};
+    std::atomic<bool> showComments{false};
+    std::atomic<bool> logVerbose{false};
+};
+
+FrontendSettings g_settings;
+
+void LoadSettings() {
+    g_settings.enabled.store(Wh_GetIntSetting(L"enabled") != 0, std::memory_order_relaxed);
+    int timeout = Wh_GetIntSetting(L"pipeTimeoutMs");
+    if (timeout < 20) {
+        timeout = 20;
+    } else if (timeout > 2000) {
+        timeout = 2000;
+    }
+    g_settings.pipeTimeoutMs.store(static_cast<uint32_t>(timeout), std::memory_order_relaxed);
+    g_settings.shiftToggleAscii.store(Wh_GetIntSetting(L"shiftToggleAscii") != 0, std::memory_order_relaxed);
+    g_settings.showComments.store(Wh_GetIntSetting(L"showComments") != 0, std::memory_order_relaxed);
+    g_settings.logVerbose.store(Wh_GetIntSetting(L"logVerbose") != 0, std::memory_order_relaxed);
+
+    Wh_Log(L"[Settings] enabled=%d timeoutMs=%u shiftToggle=%d comments=%d verbose=%d",
+           g_settings.enabled.load() ? 1 : 0,
+           g_settings.pipeTimeoutMs.load(),
+           g_settings.shiftToggleAscii.load() ? 1 : 0,
+           g_settings.showComments.load() ? 1 : 0,
+           g_settings.logVerbose.load() ? 1 : 0);
+}
+
+SRWLOCK g_initLock = SRWLOCK_INIT;
+std::atomic<bool> g_inputServiceHooked{false};
+std::atomic<void*> g_activeEditBufferClient{nullptr};
+std::atomic<void*> g_activeCandidateClient{nullptr};
+
+SRWLOCK g_stateLock = SRWLOCK_INIT;
+std::atomic<bool> g_isComposing{false};
+std::atomic<bool> g_asciiMode{false};
+bool g_swallowedVks[256] = {};
+bool g_shiftTapPending = false;
+
+SRWLOCK g_pipeLock = SRWLOCK_INIT;
+HANDLE g_hPipe = INVALID_HANDLE_VALUE;
+HANDLE g_hPipeIoEvent = nullptr;
+ULONGLONG g_reconnectAfterTick = 0;
+
+// =============================================================================
+// String & COM Helpers
+// =============================================================================
+
+std::wstring Utf8BytesToWide(const uint8_t* data, size_t len) {
+    if (!data || len == 0) {
+        return {};
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(data),
+                                   static_cast<int>(len), nullptr, 0);
+    if (wlen <= 0) {
+        return {};
+    }
+    std::wstring out(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(data),
+                        static_cast<int>(len), out.data(), wlen);
+    return out;
+}
+
+const wchar_t* GetFileNamePart(const wchar_t* path) {
+    if (!path) {
+        return L"";
+    }
+    const wchar_t* slash = wcsrchr(path, L'\\');
+    const wchar_t* fslash = wcsrchr(path, L'/');
+    const wchar_t* sep = (slash > fslash) ? slash : fslash;
+    return sep ? (sep + 1) : path;
+}
+
+using WindowsGetStringRawBuffer_t = PCWSTR(WINAPI*)(void* hstring, UINT32* length);
+using WindowsDeleteString_t = HRESULT(WINAPI*)(void* hstring);
+WindowsGetStringRawBuffer_t pWindowsGetStringRawBuffer = nullptr;
+WindowsDeleteString_t pWindowsDeleteString = nullptr;
+
+void EnsureWinRtStringApis() {
+    if (pWindowsGetStringRawBuffer && pWindowsDeleteString) {
+        return;
+    }
+    HMODULE hCombase = GetModuleHandleW(L"combase.dll");
+    if (!hCombase) {
+        hCombase = LoadLibraryW(L"combase.dll");
+    }
+    if (hCombase) {
+        pWindowsGetStringRawBuffer = reinterpret_cast<WindowsGetStringRawBuffer_t>(
+            GetProcAddress(hCombase, "WindowsGetStringRawBuffer"));
+        pWindowsDeleteString = reinterpret_cast<WindowsDeleteString_t>(
+            GetProcAddress(hCombase, "WindowsDeleteString"));
+    }
+}
+
+inline ULONG ComRelease(void* pObj) {
+    if (!pObj) {
+        return 0;
+    }
+    void** vtbl = *reinterpret_cast<void***>(pObj);
+    if (!vtbl || !vtbl[2]) {
+        return 0;
+    }
+    using Release_t = ULONG(WINAPI*)(void*);
+    return reinterpret_cast<Release_t>(vtbl[2])(pObj);
+}
+
+struct CoreKeyInfo {
+    bool valid = false;
+    uint32_t virtualKey = 0;
+    uint32_t keyStatus = 0;
+    uint32_t deviceFlag = 0;
+    unsigned char handled = 0;
+    std::wstring unicode;
+};
+
+CoreKeyInfo ReadCoreTextKeyEventArgs(void* pKeyEventArgs) {
+    CoreKeyInfo info;
+    if (!pKeyEventArgs) {
+        return info;
+    }
+    void** argsVtbl = *reinterpret_cast<void***>(pKeyEventArgs);
+    if (!argsVtbl) {
+        return info;
+    }
+
+    using GetKey_t = HRESULT(WINAPI*)(void*, void**);
+    using GetHandled_t = HRESULT(WINAPI*)(void*, unsigned char*);
+
+    if (argsVtbl[7]) {
+        reinterpret_cast<GetHandled_t>(argsVtbl[7])(pKeyEventArgs, &info.handled);
+    }
+
+    void* pKey = nullptr;
+    if (!argsVtbl[6] || FAILED(reinterpret_cast<GetKey_t>(argsVtbl[6])(pKeyEventArgs, &pKey)) || !pKey) {
+        return info;
+    }
+
+    void** keyVtbl = *reinterpret_cast<void***>(pKey);
+    if (keyVtbl) {
+        using GetU32_t = HRESULT(WINAPI*)(void*, uint32_t*);
+        using GetHstr_t = HRESULT(WINAPI*)(void*, void**);
+
+        if (keyVtbl[11] && SUCCEEDED(reinterpret_cast<GetU32_t>(keyVtbl[11])(pKey, &info.virtualKey))) {
+            info.valid = true;
+        }
+        if (keyVtbl[10]) {
+            reinterpret_cast<GetU32_t>(keyVtbl[10])(pKey, &info.keyStatus);
+        }
+        if (keyVtbl[7]) {
+            reinterpret_cast<GetU32_t>(keyVtbl[7])(pKey, &info.deviceFlag);
+        }
+        if (keyVtbl[9]) {
+            EnsureWinRtStringApis();
+            void* hstr = nullptr;
+            if (SUCCEEDED(reinterpret_cast<GetHstr_t>(keyVtbl[9])(pKey, &hstr)) && hstr) {
+                if (pWindowsGetStringRawBuffer) {
+                    UINT32 len = 0;
+                    PCWSTR raw = pWindowsGetStringRawBuffer(hstr, &len);
+                    if (raw && len > 0) {
+                        info.unicode.assign(raw, len);
+                    }
+                }
+                if (pWindowsDeleteString) {
+                    pWindowsDeleteString(hstr);
+                }
+            }
+        }
+    }
+
+    ComRelease(pKey);
+    return info;
+}
+
+bool SetCoreTextKeyEventHandled(void* pKeyEventArgs, bool handled) {
+    if (!pKeyEventArgs) {
+        return false;
+    }
+    void** argsVtbl = *reinterpret_cast<void***>(pKeyEventArgs);
+    if (!argsVtbl || !argsVtbl[8]) {
+        return false;
+    }
+    using PutHandled_t = HRESULT(WINAPI*)(void*, unsigned char);
+    HRESULT hr = reinterpret_cast<PutHandled_t>(argsVtbl[8])(pKeyEventArgs, handled ? 1 : 0);
+    return SUCCEEDED(hr);
+}
+
+// =============================================================================
+// Named Pipe Client (Overlapped + Timeout + Fail-Open Backoff)
+// =============================================================================
+
+void ClosePipeLocked(bool withBackoff) {
+    if (g_hPipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_hPipe);
+        g_hPipe = INVALID_HANDLE_VALUE;
+    }
+    if (withBackoff) {
+        g_reconnectAfterTick = GetTickCount64() + 1000;
+    }
+}
+
+bool EnsurePipeConnectedLocked() {
+    if (g_hPipe != INVALID_HANDLE_VALUE) {
+        return true;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (now < g_reconnectAfterTick) {
+        return false;
+    }
+
+    if (!g_hPipeIoEvent) {
+        g_hPipeIoEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!g_hPipeIoEvent) {
+            return false;
+        }
+    }
+
+    HANDLE h = CreateFileW(
+        kPipeName,
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED,
+        nullptr);
+
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (g_settings.logVerbose.load(std::memory_order_relaxed)) {
+            Wh_Log(L"[Pipe] Connect failed err=%lu (fail-open to native)", err);
+        }
+        g_reconnectAfterTick = now + 1000;
+        return false;
+    }
+
+    g_hPipe = h;
+    Wh_Log(L"[Pipe] Connected to %s", kPipeName);
+    return true;
+}
+
+bool PipeReadExactTimedLocked(void* dst, DWORD len, DWORD timeoutMs) {
+    auto* ptr = reinterpret_cast<uint8_t*>(dst);
+    DWORD total = 0;
+    ULONGLONG deadline = GetTickCount64() + timeoutMs;
+
+    while (total < len) {
+        ULONGLONG now = GetTickCount64();
+        DWORD rem = (now < deadline) ? static_cast<DWORD>(deadline - now) : 0;
+        if (rem == 0) {
+            return false;
+        }
+
+        ResetEvent(g_hPipeIoEvent);
+        OVERLAPPED ov{};
+        ov.hEvent = g_hPipeIoEvent;
+        DWORD got = 0;
+        BOOL ok = ReadFile(g_hPipe, ptr + total, len - total, &got, &ov);
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                DWORD wr = WaitForSingleObject(g_hPipeIoEvent, rem);
+                if (wr != WAIT_OBJECT_0) {
+                    CancelIoEx(g_hPipe, &ov);
+                    return false;
+                }
+                if (!GetOverlappedResult(g_hPipe, &ov, &got, FALSE)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        if (got == 0) {
+            return false;
+        }
+        total += got;
+    }
+    return true;
+}
+
+bool PipeWriteExactTimedLocked(const void* src, DWORD len, DWORD timeoutMs) {
+    const auto* ptr = reinterpret_cast<const uint8_t*>(src);
+    DWORD total = 0;
+    ULONGLONG deadline = GetTickCount64() + timeoutMs;
+
+    while (total < len) {
+        ULONGLONG now = GetTickCount64();
+        DWORD rem = (now < deadline) ? static_cast<DWORD>(deadline - now) : 0;
+        if (rem == 0) {
+            return false;
+        }
+
+        ResetEvent(g_hPipeIoEvent);
+        OVERLAPPED ov{};
+        ov.hEvent = g_hPipeIoEvent;
+        DWORD written = 0;
+        BOOL ok = WriteFile(g_hPipe, ptr + total, len - total, &written, &ov);
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                DWORD wr = WaitForSingleObject(g_hPipeIoEvent, rem);
+                if (wr != WAIT_OBJECT_0) {
+                    CancelIoEx(g_hPipe, &ov);
+                    return false;
+                }
+                if (!GetOverlappedResult(g_hPipe, &ov, &written, FALSE)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        if (written == 0) {
+            return false;
+        }
+        total += written;
+    }
+    return true;
+}
+
+bool ParseResponseBuffer(const std::vector<uint8_t>& buf, ParsedResponse& out) {
+    if (buf.size() < sizeof(BridgeResponseHeader)) {
+        return false;
+    }
+    BridgeResponseHeader hdr{};
+    memcpy(&hdr, buf.data(), sizeof(hdr));
+    if (hdr.magic != kProtoMagic || hdr.version != kProtoVersion) {
+        return false;
+    }
+
+    size_t pos = sizeof(hdr);
+    if (pos + hdr.commitBytes + hdr.preeditBytes > buf.size()) {
+        return false;
+    }
+
+    out.valid = true;
+    out.handled = (hdr.flags & kRespHandled) != 0;
+    out.isComposing = (hdr.flags & kRespComposing) != 0;
+    out.isAscii = (hdr.flags & kRespAscii) != 0;
+    out.isLastPage = (hdr.flags & kRespLastPage) != 0;
+    out.isReady = (hdr.flags & kRespReady) != 0;
+    out.pageNo = hdr.pageNo;
+    out.pageSize = hdr.pageSize;
+    out.highlighted = hdr.highlighted;
+    out.caretPos = hdr.caretPos;
+
+    out.commit = Utf8BytesToWide(buf.data() + pos, hdr.commitBytes);
+    pos += hdr.commitBytes;
+    out.preedit = Utf8BytesToWide(buf.data() + pos, hdr.preeditBytes);
+    pos += hdr.preeditBytes;
+
+    out.candidates.clear();
+    out.candidates.reserve(hdr.candCount);
+    for (uint32_t i = 0; i < hdr.candCount; ++i) {
+        if (pos + sizeof(BridgeCandHeader) > buf.size()) {
+            return false;
+        }
+        BridgeCandHeader ch{};
+        memcpy(&ch, buf.data() + pos, sizeof(ch));
+        pos += sizeof(ch);
+        if (pos + ch.textBytes + ch.commentBytes > buf.size()) {
+            return false;
+        }
+        ParsedCandidate c;
+        c.text = Utf8BytesToWide(buf.data() + pos, ch.textBytes);
+        pos += ch.textBytes;
+        c.comment = Utf8BytesToWide(buf.data() + pos, ch.commentBytes);
+        pos += ch.commentBytes;
+        out.candidates.push_back(std::move(c));
+    }
+    return true;
+}
+
+bool SendBridgeRequest(ReqOp op, uint32_t arg1, uint32_t arg2, uint32_t arg3, ParsedResponse& out) {
+    out = ParsedResponse{};
+    DWORD timeoutMs = g_settings.pipeTimeoutMs.load(std::memory_order_relaxed);
+
+    AcquireSRWLockExclusive(&g_pipeLock);
+    if (!EnsurePipeConnectedLocked()) {
+        ReleaseSRWLockExclusive(&g_pipeLock);
+        return false;
+    }
+
+    BridgeRequest req{kProtoMagic, kProtoVersion, static_cast<uint32_t>(op), arg1, arg2, arg3};
+    bool ok = PipeWriteExactTimedLocked(&req, sizeof(req), timeoutMs);
+    uint32_t respLen = 0;
+    if (ok) {
+        ok = PipeReadExactTimedLocked(&respLen, sizeof(respLen), timeoutMs);
+    }
+    std::vector<uint8_t> body;
+    if (ok && respLen > 0 && respLen <= 262144) {
+        body.resize(respLen);
+        ok = PipeReadExactTimedLocked(body.data(), respLen, timeoutMs);
+    } else if (ok) {
+        ok = false;
+    }
+
+    if (!ok) {
+        Wh_Log(L"[Pipe] Request op=%u failed/timed out, closing pipe (fail-open)", static_cast<uint32_t>(op));
+        ClosePipeLocked(true);
+        ReleaseSRWLockExclusive(&g_pipeLock);
+        return false;
+    }
+
+    ReleaseSRWLockExclusive(&g_pipeLock);
+    return ParseResponseBuffer(body, out);
+}
+
+// =============================================================================
+// InputService.dll Function Pointers (verified in ms-pinyin-rime-probe)
+// =============================================================================
+
+using CandItem_Create_t = HRESULT(__cdecl*)(void** ppItem);
+CandItem_Create_t CandItem_Create = nullptr;
+
+using CandItem_SetDisplayString_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA const wchar_t* pszText);
+CandItem_SetDisplayString_t CandItem_SetDisplayString = nullptr;
+
+using CandList_Create_t = HRESULT(__cdecl*)(void** ppList);
+CandList_Create_t CandList_Create = nullptr;
+
+using CandList_AddItem_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pItem);
+CandList_AddItem_t CandList_AddItem = nullptr;
+
+using CandList_SetCountPerPage_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned int countPerPage);
+CandList_SetCountPerPage_t CandList_SetCountPerPage = nullptr;
+
+using EditBuf_StartComposition_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+EditBuf_StartComposition_t EditBuf_StartComposition_Original = nullptr;
+
+using EditBuf_CompleteComposition_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA int options);
+EditBuf_CompleteComposition_t EditBuf_CompleteComposition_Original = nullptr;
+
+using EditBuf_UpdateText_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA const void* pPreedit, const void* pComposing);
+EditBuf_UpdateText_t EditBuf_UpdateText_Original = nullptr;
+
+using CandClient_Initialize_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pWinClient);
+CandClient_Initialize_t CandClient_Initialize_Original = nullptr;
+
+using CandClient_Uninitialize_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+CandClient_Uninitialize_t CandClient_Uninitialize_Original = nullptr;
+
+using CandClient_SubmitCandidateList_t =
+    HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pCandList, unsigned int listType, void* pHandler);
+CandClient_SubmitCandidateList_t CandClient_SubmitCandidateList_Original = nullptr;
+
+using CandClient_Hide_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned int listType);
+CandClient_Hide_t CandClient_Hide_Original = nullptr;
+
+using CandClient_HideAll_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+CandClient_HideAll_t CandClient_HideAll_Original = nullptr;
+
+using Host_OnKeyDown_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs);
+Host_OnKeyDown_t Host_OnKeyDown_Original = nullptr;
+
+using Host_OnKeyUp_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs);
+Host_OnKeyUp_t Host_OnKeyUp_Original = nullptr;
+
+using Host_OnFocusRemoved_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pContext, void* pArgs);
+Host_OnFocusRemoved_t Host_OnFocusRemoved_Original = nullptr;
+
+using EditBuf_SetEditBuffer_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pEditBuf);
+EditBuf_SetEditBuffer_t EditBuf_SetEditBuffer_Original = nullptr;
+
+using EditBuf_RefreshComposition_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pPool);
+EditBuf_RefreshComposition_t EditBuf_RefreshComposition_Original = nullptr;
+
+// MSVC x64 std::wstring ABI (32 bytes, read-only view for _UpdateText)
+struct MsvcWStringView {
+    union {
+        wchar_t buf[8];
+        const wchar_t* ptr;
+    };
+    uint64_t size;
+    uint64_t cap;
+};
+
+MsvcWStringView MakeMsvcWStringView(const wchar_t* text) {
+    MsvcWStringView s{};
+    size_t len = text ? wcslen(text) : 0;
+    s.size = static_cast<uint64_t>(len);
+    if (len < 8) {
+        if (len > 0) {
+            wmemcpy(s.buf, text, len);
+        }
+        s.buf[len] = L'\0';
+        s.cap = 7;
+    } else {
+        s.ptr = text;
+        s.cap = static_cast<uint64_t>(len);
+    }
+    return s;
+}
+
+// =============================================================================
+// TSF3 EditBuffer & Native CandidateClient Drivers
+// =============================================================================
+
+void CommitTextViaEditBuffer(void* pEditBuf, const wchar_t* text) {
+    if (!pEditBuf ||
+        !EditBuf_StartComposition_Original ||
+        !EditBuf_UpdateText_Original ||
+        !EditBuf_CompleteComposition_Original) {
+        return;
+    }
+#ifdef _WIN64
+    const auto* base = reinterpret_cast<const uint8_t*>(pEditBuf);
+    void* pCoreEditBuf = *reinterpret_cast<void* const*>(base + 0x10);
+    if (!pCoreEditBuf) {
+        return;
+    }
+    void* pCoreComp = *reinterpret_cast<void* const*>(base + 0x18);
+    HRESULT hrStart = pCoreComp ? S_OK : EditBuf_StartComposition_Original(pEditBuf);
+    if (SUCCEEDED(hrStart)) {
+        MsvcWStringView sText = MakeMsvcWStringView(text);
+        MsvcWStringView sEmpty = MakeMsvcWStringView(L"");
+        EditBuf_UpdateText_Original(pEditBuf, &sText, &sEmpty);
+        EditBuf_CompleteComposition_Original(pEditBuf, 0);
+    }
+#endif
+}
+
+void UpdatePreeditViaEditBuffer(void* pEditBuf, const wchar_t* preedit) {
+    if (!pEditBuf ||
+        !EditBuf_StartComposition_Original ||
+        !EditBuf_UpdateText_Original) {
+        return;
+    }
+#ifdef _WIN64
+    const auto* base = reinterpret_cast<const uint8_t*>(pEditBuf);
+    void* pCoreEditBuf = *reinterpret_cast<void* const*>(base + 0x10);
+    if (!pCoreEditBuf) {
+        return;
+    }
+    void* pCoreComp = *reinterpret_cast<void* const*>(base + 0x18);
+    HRESULT hrStart = pCoreComp ? S_OK : EditBuf_StartComposition_Original(pEditBuf);
+    if (SUCCEEDED(hrStart)) {
+        MsvcWStringView sEmpty = MakeMsvcWStringView(L"");
+        MsvcWStringView sPreedit = MakeMsvcWStringView(preedit);
+        EditBuf_UpdateText_Original(pEditBuf, &sEmpty, &sPreedit);
+    }
+#endif
+}
+
+void CancelCompositionViaEditBuffer(void* pEditBuf) {
+    if (!pEditBuf || !EditBuf_CompleteComposition_Original) {
+        return;
+    }
+#ifdef _WIN64
+    const auto* base = reinterpret_cast<const uint8_t*>(pEditBuf);
+    void* pCoreEditBuf = *reinterpret_cast<void* const*>(base + 0x10);
+    void* pCoreComp = *reinterpret_cast<void* const*>(base + 0x18);
+    if (!pCoreEditBuf || !pCoreComp) {
+        return;
+    }
+    EditBuf_CompleteComposition_Original(pEditBuf, 2);
+#endif
+}
+
+void HideRimeCandidates();
+void ApplyRimeResponse(const ParsedResponse& resp);
+
+// Minimal static ICandidateUIHandler2 COM stub (verified in probe)
+struct DummyCandidateUIHandler2 {
+    void** vtbl;
+};
+
+constexpr GUID kIidIUnknown = {
+    0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+
+HRESULT STDMETHODCALLTYPE DummyHandler_QueryInterface(void* pThis, const GUID& riid, void** ppv) {
+    if (!ppv) {
+        return E_POINTER;
+    }
+    if (memcmp(&riid, &kIidIUnknown, sizeof(GUID)) == 0) {
+        *ppv = pThis;
+        return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+}
+
+ULONG STDMETHODCALLTYPE DummyHandler_AddRef(void*) {
+    return 1;
+}
+
+ULONG STDMETHODCALLTYPE DummyHandler_Release(void*) {
+    return 1;
+}
+
+template <int Slot>
+#ifdef _WIN64
+HRESULT STDMETHODCALLTYPE DummyHandler_Stub(void*, uintptr_t, uintptr_t, uintptr_t) {
+    return S_OK;
+}
+#else
+HRESULT STDMETHODCALLTYPE DummyHandler_Stub(void*) {
+    return S_OK;
+}
+#endif
+
+HRESULT STDMETHODCALLTYPE DummyHandler_OnCandidateItemSelected(
+    void* /*pThis*/,
+    unsigned int index,
+    void* /*pList*/,
+    uint32_t /*selectType*/) {
+    if (!g_settings.enabled.load(std::memory_order_relaxed)) {
+        return S_OK;
+    }
+
+    ParsedResponse resp;
+    if (SendBridgeRequest(ReqOp::Select, index, 0, 0, resp) && resp.valid) {
+        ApplyRimeResponse(resp);
+    } else {
+        g_isComposing.store(false, std::memory_order_release);
+        HideRimeCandidates();
+    }
+    return S_OK;
+}
+
+void* g_dummyCandHandlerVtbl[] = {
+    reinterpret_cast<void*>(&DummyHandler_QueryInterface),
+    reinterpret_cast<void*>(&DummyHandler_AddRef),
+    reinterpret_cast<void*>(&DummyHandler_Release),
+    reinterpret_cast<void*>(&DummyHandler_Stub<3>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<4>),
+    reinterpret_cast<void*>(&DummyHandler_OnCandidateItemSelected),
+    reinterpret_cast<void*>(&DummyHandler_Stub<6>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<7>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<8>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<9>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<10>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<11>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<12>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<13>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<14>),
+    reinterpret_cast<void*>(&DummyHandler_Stub<15>),
+};
+
+DummyCandidateUIHandler2 g_dummyCandHandler = {g_dummyCandHandlerVtbl};
+
+void ShowRimeCandidates(const ParsedResponse& resp) {
+    void* pCandClient = g_activeCandidateClient.load(std::memory_order_acquire);
+    if (!pCandClient ||
+        !CandClient_SubmitCandidateList_Original ||
+        !CandList_Create ||
+        !CandItem_Create ||
+        !CandItem_SetDisplayString ||
+        !CandList_AddItem) {
+        return;
+    }
+
+    void* pList = nullptr;
+    if (FAILED(CandList_Create(&pList)) || !pList) {
+        return;
+    }
+
+    unsigned int perPage = (resp.pageSize > 0) ? static_cast<unsigned int>(resp.pageSize)
+                                               : static_cast<unsigned int>(resp.candidates.size());
+    if (CandList_SetCountPerPage && perPage > 0) {
+        CandList_SetCountPerPage(
+#ifdef _WIN64
+            pList,
+#else
+            pList, nullptr,
+#endif
+            perPage);
+    }
+
+    bool showComments = g_settings.showComments.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < resp.candidates.size(); ++i) {
+        void* pItem = nullptr;
+        if (SUCCEEDED(CandItem_Create(&pItem)) && pItem) {
+            std::wstring label;
+            if (resp.highlighted > 0 && static_cast<int32_t>(i) == resp.highlighted) {
+                label += L"\u25B8 ";
+            }
+            label += resp.candidates[i].text;
+            if (showComments && !resp.candidates[i].comment.empty()) {
+                label += L" ";
+                label += resp.candidates[i].comment;
+            }
+            if (SUCCEEDED(CandItem_SetDisplayString(
+#ifdef _WIN64
+                    pItem,
+#else
+                    pItem, nullptr,
+#endif
+                    label.c_str()))) {
+                CandList_AddItem(
+#ifdef _WIN64
+                    pList,
+#else
+                    pList, nullptr,
+#endif
+                    pItem);
+            }
+            ComRelease(pItem);
+        }
+    }
+
+    CandClient_SubmitCandidateList_Original(
+#ifdef _WIN64
+        pCandClient,
+#else
+        pCandClient, nullptr,
+#endif
+        pList,
+        0,
+        &g_dummyCandHandler);
+
+    ComRelease(pList);
+}
+
+void HideRimeCandidates() {
+    void* pCandClient = g_activeCandidateClient.load(std::memory_order_acquire);
+    if (!pCandClient || !CandClient_Hide_Original) {
+        return;
+    }
+    CandClient_Hide_Original(
+#ifdef _WIN64
+        pCandClient,
+#else
+        pCandClient, nullptr,
+#endif
+        0);
+}
+
+void ApplyRimeResponse(const ParsedResponse& resp) {
+    void* pEditBuf = g_activeEditBufferClient.load(std::memory_order_acquire);
+
+    if (!resp.commit.empty()) {
+        CommitTextViaEditBuffer(pEditBuf, resp.commit.c_str());
+    }
+
+    if (!resp.preedit.empty()) {
+        UpdatePreeditViaEditBuffer(pEditBuf, resp.preedit.c_str());
+    } else if (resp.commit.empty() && !resp.isComposing) {
+        CancelCompositionViaEditBuffer(pEditBuf);
+    }
+
+    if (!resp.candidates.empty()) {
+        ShowRimeCandidates(resp);
+    } else {
+        HideRimeCandidates();
+    }
+
+    g_isComposing.store(resp.isComposing, std::memory_order_release);
+}
+
+// =============================================================================
+// Windows VK -> X11 Keysym + Rime Modifier Mask Mapping
+// =============================================================================
+
+constexpr uint32_t kRimeShiftMask = 1u << 0;
+constexpr uint32_t kRimeLockMask = 1u << 1;
+constexpr uint32_t kRimeControlMask = 1u << 2;
+constexpr uint32_t kRimeAltMask = 1u << 3;
+
+bool IsModifierVk(uint32_t vk) {
+    switch (vk) {
+        case VK_SHIFT:
+        case VK_LSHIFT:
+        case VK_RSHIFT:
+        case VK_CONTROL:
+        case VK_LCONTROL:
+        case VK_RCONTROL:
+        case VK_MENU:
+        case VK_LMENU:
+        case VK_RMENU:
+        case VK_LWIN:
+        case VK_RWIN:
+        case VK_CAPITAL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+uint32_t MapVkToKeysym(const CoreKeyInfo& key, bool shiftDown) {
+    switch (key.virtualKey) {
+        case VK_BACK:     return 0xff08;
+        case VK_TAB:      return 0xff09;
+        case VK_RETURN:   return 0xff0d;
+        case VK_ESCAPE:   return 0xff1b;
+        case VK_SPACE:    return 0x0020;
+        case VK_PRIOR:    return 0xff55;
+        case VK_NEXT:     return 0xff56;
+        case VK_END:      return 0xff57;
+        case VK_HOME:     return 0xff50;
+        case VK_LEFT:     return 0xff51;
+        case VK_UP:       return 0xff52;
+        case VK_RIGHT:    return 0xff53;
+        case VK_DOWN:     return 0xff54;
+        case VK_DELETE:   return 0xffff;
+        case VK_NUMPAD0:  return 0xffb0;
+        case VK_NUMPAD1:  return 0xffb1;
+        case VK_NUMPAD2:  return 0xffb2;
+        case VK_NUMPAD3:  return 0xffb3;
+        case VK_NUMPAD4:  return 0xffb4;
+        case VK_NUMPAD5:  return 0xffb5;
+        case VK_NUMPAD6:  return 0xffb6;
+        case VK_NUMPAD7:  return 0xffb7;
+        case VK_NUMPAD8:  return 0xffb8;
+        case VK_NUMPAD9:  return 0xffb9;
+        case VK_MULTIPLY: return 0xffaa;
+        case VK_ADD:      return 0xffab;
+        case VK_SUBTRACT: return 0xffad;
+        case VK_DECIMAL:  return 0xffae;
+        case VK_DIVIDE:   return 0xffaf;
+        default:
+            break;
+    }
+
+    if (key.virtualKey >= VK_F1 && key.virtualKey <= VK_F12) {
+        return 0xffbe + (key.virtualKey - VK_F1);
+    }
+
+    // Prefer WinRT UnicodeString for printable ASCII (handles Shift symbols cleanly)
+    if (key.unicode.size() == 1) {
+        wchar_t ch = key.unicode[0];
+        if (ch >= 0x20 && ch <= 0x7E) {
+            return static_cast<uint32_t>(ch);
+        }
+    }
+
+    // Fallback when Ctrl/Alt suppressed UnicodeString
+    if (key.virtualKey >= 'A' && key.virtualKey <= 'Z') {
+        return shiftDown ? key.virtualKey : (key.virtualKey - 'A' + 'a');
+    }
+    if (key.virtualKey >= '0' && key.virtualKey <= '9') {
+        return key.virtualKey;
+    }
+    switch (key.virtualKey) {
+        case VK_OEM_MINUS:  return shiftDown ? '_' : '-';
+        case VK_OEM_PLUS:   return shiftDown ? '+' : '=';
+        case VK_OEM_4:      return shiftDown ? '{' : '[';
+        case VK_OEM_6:      return shiftDown ? '}' : ']';
+        case VK_OEM_1:      return shiftDown ? ':' : ';';
+        case VK_OEM_7:      return shiftDown ? '"' : '\'';
+        case VK_OEM_COMMA:  return shiftDown ? '<' : ',';
+        case VK_OEM_PERIOD: return shiftDown ? '>' : '.';
+        case VK_OEM_2:      return shiftDown ? '?' : '/';
+        case VK_OEM_5:      return shiftDown ? '|' : '\\';
+        case VK_OEM_3:      return shiftDown ? '~' : '`';
+        default:
+            return 0;
+    }
+}
+
+// =============================================================================
+// Hooks
+// =============================================================================
+
+HRESULT WH_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs) {
+    if (!g_settings.enabled.load(std::memory_order_relaxed)) {
+        return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
+    }
+
+    CoreKeyInfo key = ReadCoreTextKeyEventArgs(pKeyEventArgs);
+    if (!key.valid) {
+        return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
+    }
+
+    // Track standalone Shift tap for syncing Chinese/English bypass with MS Pinyin
+    if (key.virtualKey == VK_SHIFT || key.virtualKey == VK_LSHIFT || key.virtualKey == VK_RSHIFT) {
+        if (g_settings.shiftToggleAscii.load(std::memory_order_relaxed) &&
+            !g_isComposing.load(std::memory_order_acquire)) {
+            AcquireSRWLockExclusive(&g_stateLock);
+            g_shiftTapPending = true;
+            ReleaseSRWLockExclusive(&g_stateLock);
+        }
+        return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
+    } else if (g_shiftTapPending) {
+        AcquireSRWLockExclusive(&g_stateLock);
+        g_shiftTapPending = false;
+        ReleaseSRWLockExclusive(&g_stateLock);
+    }
+
+    if (IsModifierVk(key.virtualKey)) {
+        return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
+    }
+
+    bool winDown = (GetKeyState(VK_LWIN) & 0x8000) != 0 || (GetKeyState(VK_RWIN) & 0x8000) != 0;
+    bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    bool capsOn = (GetKeyState(VK_CAPITAL) & 1) != 0;
+    bool composing = g_isComposing.load(std::memory_order_acquire);
+
+    // Always bypass Win shortcuts; bypass Ctrl/Alt/CapsLock/English mode when not composing
+    if (winDown || (!composing && (ctrlDown || altDown || capsOn ||
+                                   g_asciiMode.load(std::memory_order_acquire)))) {
+        return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
+    }
+
+    uint32_t keysym = MapVkToKeysym(key, shiftDown);
+    if (keysym == 0) {
+        return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
+    }
+
+    uint32_t mask = 0;
+    if (shiftDown) mask |= kRimeShiftMask;
+    if (capsOn)    mask |= kRimeLockMask;
+    if (ctrlDown)  mask |= kRimeControlMask;
+    if (altDown)   mask |= kRimeAltMask;
+
+    ParsedResponse resp;
+    bool rpcOk = SendBridgeRequest(ReqOp::Key, keysym, mask, key.virtualKey, resp);
+    if (!rpcOk || !resp.valid || !resp.isReady) {
+        // Fail-open to native Microsoft Pinyin
+        if (composing) {
+            void* pEditBuf = g_activeEditBufferClient.load(std::memory_order_acquire);
+            CancelCompositionViaEditBuffer(pEditBuf);
+            HideRimeCandidates();
+            g_isComposing.store(false, std::memory_order_release);
+        }
+        return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
+    }
+
+    if (!resp.handled) {
+        // Rime explicitly declined the key (e.g., navigation/Enter/Escape when idle).
+        // Pass straight to target app without letting MS Pinyin hijack it.
+        SetCoreTextKeyEventHandled(pKeyEventArgs, false);
+        return S_OK;
+    }
+
+    if (key.virtualKey < 256) {
+        AcquireSRWLockExclusive(&g_stateLock);
+        g_swallowedVks[key.virtualKey] = true;
+        ReleaseSRWLockExclusive(&g_stateLock);
+    }
+
+    SetCoreTextKeyEventHandled(pKeyEventArgs, true);
+    ApplyRimeResponse(resp);
+
+    if (g_settings.logVerbose.load(std::memory_order_relaxed)) {
+        Wh_Log(L"[Rime][KeyDown] VK=0x%02X sym=0x%X commit='%s' preedit='%s' cands=%zu",
+               key.virtualKey, keysym, resp.commit.c_str(), resp.preedit.c_str(),
+               resp.candidates.size());
+    }
+    return S_OK;
+}
+
+HRESULT WH_THISCALL Host_OnKeyUp_Hook(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs) {
+    if (!g_settings.enabled.load(std::memory_order_relaxed)) {
+        return Host_OnKeyUp_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
+    }
+
+    CoreKeyInfo key = ReadCoreTextKeyEventArgs(pKeyEventArgs);
+    if (key.valid &&
+        (key.virtualKey == VK_SHIFT || key.virtualKey == VK_LSHIFT || key.virtualKey == VK_RSHIFT)) {
+        bool toggleNow = false;
+        AcquireSRWLockExclusive(&g_stateLock);
+        if (g_shiftTapPending) {
+            g_shiftTapPending = false;
+            toggleNow = true;
+        }
+        ReleaseSRWLockExclusive(&g_stateLock);
+
+        if (toggleNow && g_settings.shiftToggleAscii.load(std::memory_order_relaxed) &&
+            !g_isComposing.load(std::memory_order_acquire)) {
+            bool nextAscii = !g_asciiMode.load(std::memory_order_acquire);
+            g_asciiMode.store(nextAscii, std::memory_order_release);
+            Wh_Log(L"[Mode] Shift tap -> asciiMode=%d", nextAscii ? 1 : 0);
+        }
+        return Host_OnKeyUp_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
+    }
+
+    bool swallowed = false;
+    if (key.valid && key.virtualKey < 256) {
+        AcquireSRWLockExclusive(&g_stateLock);
+        swallowed = g_swallowedVks[key.virtualKey];
+        g_swallowedVks[key.virtualKey] = false;
+        ReleaseSRWLockExclusive(&g_stateLock);
+    }
+
+    if (swallowed) {
+        SetCoreTextKeyEventHandled(pKeyEventArgs, true);
+        return S_OK;
+    }
+
+    return Host_OnKeyUp_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
+}
+
+HRESULT WH_THISCALL Host_OnFocusRemoved_Hook(THIS_DECL_COMMA void* pContext, void* pArgs) {
+    bool wasComposing = g_isComposing.exchange(false, std::memory_order_acq_rel);
+    AcquireSRWLockExclusive(&g_stateLock);
+    ZeroMemory(g_swallowedVks, sizeof(g_swallowedVks));
+    g_shiftTapPending = false;
+    ReleaseSRWLockExclusive(&g_stateLock);
+
+    if (wasComposing) {
+        ParsedResponse resp;
+        SendBridgeRequest(ReqOp::Clear, 0, 0, 0, resp);
+        HideRimeCandidates();
+    }
+
+    g_activeEditBufferClient.store(nullptr, std::memory_order_release);
+    return Host_OnFocusRemoved_Original(THIS_PASS_COMMA pContext, pArgs);
+}
+
+HRESULT WH_THISCALL EditBuf_SetEditBuffer_Hook(THIS_DECL_COMMA void* pEditBuf) {
+    g_activeEditBufferClient.store(pEditBuf ? pThis : nullptr, std::memory_order_release);
+    return EditBuf_SetEditBuffer_Original(THIS_PASS_COMMA pEditBuf);
+}
+
+HRESULT WH_THISCALL EditBuf_RefreshComposition_Hook(THIS_DECL_COMMA void* pPool) {
+    g_activeEditBufferClient.store(pThis, std::memory_order_release);
+    return EditBuf_RefreshComposition_Original(THIS_PASS_COMMA pPool);
+}
+
+HRESULT WH_THISCALL CandClient_Initialize_Hook(THIS_DECL_COMMA void* pWinClient) {
+    g_activeCandidateClient.store(pThis, std::memory_order_release);
+    return CandClient_Initialize_Original(THIS_PASS_COMMA pWinClient);
+}
+
+HRESULT WH_THISCALL CandClient_Uninitialize_Hook(THIS_DECL) {
+    void* expected = pThis;
+    g_activeCandidateClient.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+    return CandClient_Uninitialize_Original(THIS_PASS);
+}
+
+HRESULT WH_THISCALL CandClient_SubmitCandidateList_Hook(
+    THIS_DECL_COMMA void* pCandList,
+    unsigned int listType,
+    void* pHandler) {
+    g_activeCandidateClient.store(pThis, std::memory_order_release);
+    return CandClient_SubmitCandidateList_Original(THIS_PASS_COMMA pCandList, listType, pHandler);
+}
+
+HRESULT WH_THISCALL CandClient_Hide_Hook(THIS_DECL_COMMA unsigned int listType) {
+    if (!g_activeCandidateClient.load(std::memory_order_acquire)) {
+        g_activeCandidateClient.store(pThis, std::memory_order_release);
+    }
+    return CandClient_Hide_Original(THIS_PASS_COMMA listType);
+}
+
+HRESULT WH_THISCALL CandClient_HideAll_Hook(THIS_DECL) {
+    if (!g_activeCandidateClient.load(std::memory_order_acquire)) {
+        g_activeCandidateClient.store(pThis, std::memory_order_release);
+    }
+    return CandClient_HideAll_Original(THIS_PASS);
+}
+
+// =============================================================================
+// Symbol Binding & Deferred Loading
+// =============================================================================
+
+bool SetupInputServiceHooks(HMODULE hInputService) {
+    if (!hInputService || g_inputServiceHooked.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    AcquireSRWLockExclusive(&g_initLock);
+    if (g_inputServiceHooked.load(std::memory_order_relaxed)) {
+        ReleaseSRWLockExclusive(&g_initLock);
+        return false;
+    }
+
+    WindhawkUtils::SYMBOL_HOOK hooks[] = {
+        {
+            {
+                LR"(private: long __cdecl ChxIME::InputMethodHostTSF3::OnKeyDown(struct Windows::UI::Text::Core::ICoreTextInputMethodContext *,struct Windows::UI::Text::Core::ICoreTextKeyEventArgs *))",
+            },
+            &Host_OnKeyDown_Original,
+            Host_OnKeyDown_Hook,
+            true,
+        },
+        {
+            {
+                LR"(private: long __cdecl ChxIME::InputMethodHostTSF3::OnKeyUp(struct Windows::UI::Text::Core::ICoreTextInputMethodContext *,struct Windows::UI::Text::Core::ICoreTextKeyEventArgs *))",
+            },
+            &Host_OnKeyUp_Original,
+            Host_OnKeyUp_Hook,
+            true,
+        },
+        {
+            {
+                LR"(private: long __cdecl ChxIME::InputMethodHostTSF3::OnFocusRemoved(struct Windows::UI::Text::Core::ICoreTextInputMethodContext *,struct IInspectable *))",
+            },
+            &Host_OnFocusRemoved_Original,
+            Host_OnFocusRemoved_Hook,
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::EditBufferClientTSF3::SetEditBuffer(struct IUnknown *))",
+            },
+            &EditBuf_SetEditBuffer_Original,
+            EditBuf_SetEditBuffer_Hook,
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::EditBufferClientTSF3::RefreshComposition(struct IUnknown *))",
+            },
+            &EditBuf_RefreshComposition_Original,
+            EditBuf_RefreshComposition_Hook,
+            true,
+        },
+        {
+            {
+                LR"(private: long __cdecl ChxIME::EditBufferClientTSF3::_StartComposition(void))",
+            },
+            &EditBuf_StartComposition_Original,
+            static_cast<EditBuf_StartComposition_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(private: long __cdecl ChxIME::EditBufferClientTSF3::_CompleteComposition(enum Windows::UI::Text::Core::CoreTextCompositionCompleteOptions))",
+            },
+            &EditBuf_CompleteComposition_Original,
+            static_cast<EditBuf_CompleteComposition_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(private: long __cdecl ChxIME::EditBufferClientTSF3::_UpdateText(class std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > const &,class std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > const &))",
+            },
+            &EditBuf_UpdateText_Original,
+            static_cast<EditBuf_UpdateText_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::CandidateClient::Initialize(class ICandidateWindowClient *))",
+            },
+            &CandClient_Initialize_Original,
+            CandClient_Initialize_Hook,
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::CandidateClient::Uninitialize(void))",
+            },
+            &CandClient_Uninitialize_Original,
+            CandClient_Uninitialize_Hook,
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::CandidateClient::SubmitCandidateList(struct ICandidateList *,unsigned int,struct ICandidateUIHandler2 *))",
+            },
+            &CandClient_SubmitCandidateList_Original,
+            CandClient_SubmitCandidateList_Hook,
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::CandidateClient::Hide(unsigned int))",
+            },
+            &CandClient_Hide_Original,
+            CandClient_Hide_Hook,
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::CandidateClient::HideAll(void))",
+            },
+            &CandClient_HideAll_Original,
+            CandClient_HideAll_Hook,
+            true,
+        },
+        {
+            {
+                LR"(public: static long __cdecl ChxIME::CandidateList::CreateCandidateList(struct ICandidateList * *))",
+                LR"(public: static long __cdecl ChxIME::CandidateList::CreateCandidateList(struct ICandidateList **))",
+            },
+            &CandList_Create,
+            static_cast<CandList_Create_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::CandidateList::SetCountPerPage(unsigned int))",
+            },
+            &CandList_SetCountPerPage,
+            static_cast<CandList_SetCountPerPage_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(public: static long __cdecl ChxIME::CandidateItem::CreateCandidateItem(struct ICandidateItem * *))",
+                LR"(public: static long __cdecl ChxIME::CandidateItem::CreateCandidateItem(struct ICandidateItem **))",
+            },
+            &CandItem_Create,
+            static_cast<CandItem_Create_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::CandidateItem::SetDisplayString(unsigned short const *))",
+            },
+            &CandItem_SetDisplayString,
+            static_cast<CandItem_SetDisplayString_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::CandidateList::AddItem(struct ICandidateItem *))",
+            },
+            &CandList_AddItem,
+            static_cast<CandList_AddItem_t>(nullptr),
+            true,
+        },
+    };
+
+    bool ok = WindhawkUtils::HookSymbols(hInputService, hooks, ARRAYSIZE(hooks));
+    if (ok) {
+        g_inputServiceHooked.store(true, std::memory_order_release);
+    }
+
+    Wh_Log(L"[Init] HookSymbols ok=%d | Key=%d/%d Edit=%d/%d/%d/%d Cand=%d/%d/%d/%d/%d/%d",
+           ok ? 1 : 0,
+           Host_OnKeyDown_Original != nullptr,
+           Host_OnKeyUp_Original != nullptr,
+           EditBuf_SetEditBuffer_Original != nullptr,
+           EditBuf_StartComposition_Original != nullptr,
+           EditBuf_UpdateText_Original != nullptr,
+           EditBuf_CompleteComposition_Original != nullptr,
+           CandClient_SubmitCandidateList_Original != nullptr,
+           CandClient_Hide_Original != nullptr,
+           CandList_Create != nullptr,
+           CandItem_Create != nullptr,
+           CandItem_SetDisplayString != nullptr,
+           CandList_AddItem != nullptr);
+
+    ReleaseSRWLockExclusive(&g_initLock);
+    return ok;
+}
+
+using LoadLibraryExW_t = decltype(&LoadLibraryExW);
+LoadLibraryExW_t LoadLibraryExW_Original = nullptr;
+
+HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
+    HMODULE result = LoadLibraryExW_Original(lpLibFileName, hFile, dwFlags);
+    if (!result || !lpLibFileName || g_inputServiceHooked.load(std::memory_order_acquire)) {
+        return result;
+    }
+
+    constexpr DWORD kDataFileFlags =
+        LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE;
+    if (dwFlags & kDataFileFlags) {
+        return result;
+    }
+
+    if (_wcsicmp(GetFileNamePart(lpLibFileName), L"InputService.dll") == 0) {
+        Wh_Log(L"[Loader] InputService.dll loaded dynamically, applying hooks");
+        if (SetupInputServiceHooks(result)) {
+            Wh_ApplyHookOperations();
+        }
+    }
+
+    return result;
+}
+
+}  // namespace
+
+BOOL Wh_ModInit() {
+    Wh_Log(L"Init ms-pinyin-rime frontend in ctfmon.exe (PID=%lu)", GetCurrentProcessId());
+    LoadSettings();
+    EnsureWinRtStringApis();
+
+    if (HMODULE hInputService = GetModuleHandleW(L"InputService.dll")) {
+        SetupInputServiceHooks(hInputService);
+    } else {
+        HMODULE hKernelBase = GetModuleHandleW(L"kernelbase.dll");
+        if (!hKernelBase) {
+            hKernelBase = GetModuleHandleW(L"kernel32.dll");
+        }
+        if (FARPROC pLoadLibraryExW =
+                hKernelBase ? GetProcAddress(hKernelBase, "LoadLibraryExW") : nullptr) {
+            Wh_SetFunctionHook(
+                reinterpret_cast<void*>(pLoadLibraryExW),
+                reinterpret_cast<void*>(LoadLibraryExW_Hook),
+                reinterpret_cast<void**>(&LoadLibraryExW_Original));
+            Wh_Log(L"[Loader] Waiting for InputService.dll via LoadLibraryExW");
+        }
+    }
+
+    return TRUE;
+}
+
+void Wh_ModSettingsChanged() {
+    LoadSettings();
+}
+
+void Wh_ModUninit() {
+    Wh_Log(L"Uninit ms-pinyin-rime frontend in ctfmon.exe (PID=%lu)", GetCurrentProcessId());
+    AcquireSRWLockExclusive(&g_pipeLock);
+    ClosePipeLocked(false);
+    if (g_hPipeIoEvent) {
+        CloseHandle(g_hPipeIoEvent);
+        g_hPipeIoEvent = nullptr;
+    }
+    ReleaseSRWLockExclusive(&g_pipeLock);
+}

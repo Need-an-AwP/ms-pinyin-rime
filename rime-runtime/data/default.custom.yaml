@@ -1,0 +1,10 @@
+# ms-pinyin-rime patch over upstream rime-ice default.yaml
+# Keep all upstream defaults intact; only disable frontend-conflicting keys and unused schemas.
+patch:
+  schema_list:
+    - schema: rime_ice
+  switcher/hotkeys: []
+  ascii_composer/switch_key/Shift_L: noop
+  ascii_composer/switch_key/Shift_R: noop
+  ascii_composer/switch_key/Control_L: noop
+  ascii_composer/switch_key/Control_R: noop

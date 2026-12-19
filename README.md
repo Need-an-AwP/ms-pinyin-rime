@@ -1,44 +1,55 @@
-# ms-pinyin-rime (探索与验证阶段)
+# ms-pinyin-rime
 
-通过 Windhawk 仅注入系统输入服务进程 `ctfmon.exe`（`InputService.dll`），验证将新版微软拼音（`ChxIME` / `TSF3`）的内核替换为 Rime 的可行性。
+在保留 **Windows 11 原生微软拼音外观与系统级兼容性** 的前提下，通过两个轻量级 Windhawk Mod 将其底层输入引擎替换为 **Rime（`librime` + 雾凇拼音 `rime-ice` 词库）**。
 
-## 本阶段核心符号逆向发现
+## 特性
 
-通过解析本机 `C:\Windows\System32\InputService.dll` 的公开 PDB 符号与反汇编，确认了以下关键细节：
+- **原生体验**：直接使用 Windows 11 原生候选窗、焦点跟随与上屏体验，无需第三方前端皮肤。
+- **进程隔离与自动降级**：Rime 引擎运行在 Windhawk 托管的独立隔离进程中，即使引擎崩溃或重新部署词库，也不会拖垮系统输入法；通信超时自动静默降级回原生微软拼音。
+- **绿色单目录聚合**：所有 `librime` 二进制、词库、配置、编译缓存与用户词频全部收口在 `rime-runtime/` 目录，不污染 `Program Files` 与 `%APPDATA%`。
+- **零上游 Fork 维护**：仓库仅跟踪极简 `*.custom.yaml` 补丁，上游 `librime` 与 `rime-ice` 通过脚本一键拉取和更新。
 
-1. **按键入口与截停机制（`InputMethodHostTSF3::OnKeyDown` / `OnKeyUp`）**
-   - `ICoreTextKeyEventArgs`（继承自 `IInspectable`，虚表前 6 项为 `0..5`）：
-     - `vtable[6]` (`+0x30`)：`get_Key(ICoreTextKey**)`
-     - `vtable[7]` (`+0x38`)：`get_Handled(uint8_t*)`
-     - `vtable[8]` (`+0x40`)：`put_Handled(uint8_t)`
-   - `ICoreTextKey`（继承自 `IInspectable`）：
-     - `vtable[7]` (`+0x38`)：设备/软键盘标志
-     - `vtable[9]` (`+0x48`)：`get_UnicodeString(HSTRING*)`
-     - `vtable[10]` (`+0x50`)：`get_KeyStatus(uint32_t*)`
-     - `vtable[11]` (`+0x58`)：`get_VirtualKey(uint32_t*)`
-   - `ChxIME::STRING_KEY_EVENT`（x64 布局）：
-     - `+0x00..+0x1F`：MSVC `std::wstring`（SSO 缓冲区 / 指针、长度 `+0x10`、容量 `+0x18`）
-     - `+0x20` (`uint16_t`)：修饰键状态
-     - `+0x22` (`uint16_t`)：事件标志（`0x0001` = KeyDown，`0x0004` = KeyUp）
-     - `+0x28` / `+0x5C` (`uint16_t`)：虚拟键码 `VK`
-     - `+0x50` (`uint32_t`)：按键状态
+## 目录结构
 
-2. **编辑缓冲区陷阱（`EditBufferClientTSF3`）**
-   - 符号表中的 `InsertText` 与 `InsertChar` 均返回 `E_NOTIMPL`（`0x80004001`）。
-   - 真正执行 TSF3 预编辑与上屏的是三步组合：`_StartComposition()` → `_UpdateText(text, composing)` → `_CompleteComposition(0)`。
+```text
+ms-pinyin-rime/
+├── mods/
+│   ├── ms-pinyin-rime.wh.cpp         # 前端外壳 Mod（接管微软拼音输入与原生候选窗）
+│   └── ms-pinyin-rime-bridge.wh.cpp  # 后端桥接 Tool Mod（独立进程托管 librime）
+├── scripts/
+│   └── setup-rime-runtime.ps1        # 一键拉取 librime + 雾凇词库并离线部署
+└── rime-runtime/
+    └── data/
+        ├── default.custom.yaml       # 全局覆盖补丁（Git 跟踪）
+        └── rime_ice.custom.yaml      # 雾凇方案覆盖补丁（Git 跟踪）
+```
 
-3. **原生候选窗接口（`CandidateClient` / `CandidateList` / `CandidateItem`）**
-   - `CandidateList` 与 `CandidateItem` 虽为双接口 WRL 对象，但 `Clear`、`AddItem`、`GetCount`、`GetItem`、`SetDisplayString`、`GetDisplayStringRef` 全部位于主接口（`this` 偏移 `0`），可直接传入 `ICandidateList*` / `ICandidateItem*` 调用。
-   - `CandidateList::AddItem` 与 `CandidateList::GetItem` 内部均会调用 `AddRef()`，调用方使用完毕后需配对 `Release()`。
+## 快速开始
 
-## 探针 Mod 使用说明
+### 1. 准备运行时与词库
 
-核心文件：[ms-pinyin-rime-probe.wh.cpp](file:///c:/Users/17904/Desktop/ms-pinyin-rime/ms-pinyin-rime-probe.wh.cpp)
+在仓库根目录执行 PowerShell 脚本，自动下载 `librime` 与裁剪版 `rime-ice` 并完成词库部署：
 
-1. 在 Windhawk 中新建 Mod，复制 [ms-pinyin-rime-probe.wh.cpp](file:///c:/Users/17904/Desktop/ms-pinyin-rime/ms-pinyin-rime-probe.wh.cpp) 全部内容并编译。
-2. 在任务管理器中结束 **`CTF 加载程序`（`ctfmon.exe`）**，等待系统自动重启该进程完成注入。
-3. 打开 Windhawk 的 **Log output**，确认 `[Init]` 日志中各符号均为 `1`（成功绑定）。
-4. 分三步在 Windhawk Mod **Settings** 中实时切换验证（无需重启 `ctfmon.exe`）：
-   - **第一步（默认）**：直接用微软拼音打字，观察 `[Key]`、`[Edit]`、`[Cand]` 日志，确认完整调用链。
-   - **第二步（开启 `interceptTestKey`）**：在微软拼音下按任意键，确认按键被彻底吞掉不进入编辑器；再开启 `insertCharOnIntercept`，验证能否直接上屏 `'测'`。
-   - **第三步（关闭 `interceptTestKey`，开启 `overrideCandidates`）**：随便输入拼音，Win11 原生候选框会按原生数量显示 `Rime测试1` ~ `Rime测试N`；按**空格**上屏 `Rime测试1`，按数字键 **`1`~`9`** 上屏对应的 `Rime测试i`（直接原地替换预编辑串并完成上屏）。
+```powershell
+.\scripts\setup-rime-runtime.ps1
+```
+
+> 后续想更新雾凇词库时再次运行即可（可加 `-SkipBinaries` 跳过重新下载 DLL）；脚本不会覆盖你的 `*.custom.yaml` 补丁与 `*.userdb` 用户词频。
+
+### 2. 在 Windhawk 中安装两个 Mod
+
+1. **安装后端 Mod**：在 Windhawk 新建 Mod，复制 [ms-pinyin-rime-bridge.wh.cpp](file:///c:/Users/17904/Desktop/ms-pinyin-rime/mods/ms-pinyin-rime-bridge.wh.cpp) 的全部内容并编译启用；在 Mod **Settings** 中确认 `rimeDir` 指向本仓库的 `rime-runtime` 路径。
+2. **安装前端 Mod**：在 Windhawk 新建 Mod，复制 [ms-pinyin-rime.wh.cpp](file:///c:/Users/17904/Desktop/ms-pinyin-rime/mods/ms-pinyin-rime.wh.cpp) 的全部内容并编译启用。
+3. **重启系统输入服务**：在任务管理器中结束 **`CTF 加载程序`（`ctfmon.exe`）**，等待系统自动重启完成注入。
+
+### 3. 日常使用与排障
+
+- **暂停/恢复**：在前端 Mod 的 Windhawk Settings 中关闭 `enabled` 即可立即切回原生微软拼音，无需重启。
+- **重新部署词库**：修改 `rime-runtime/data/` 中的配置后，在后端 Mod 的 Settings 中修改 `deployTrigger` 为任意不同的数字并保存即可触发重新部署（或直接重新运行 `setup-rime-runtime.ps1`）。
+- **查看日志**：在 Windhawk 对应 Mod 页面打开 **Log output**（或使用 DbgView）即可查看加载与运行状态。
+
+## 致谢
+
+- [Windhawk](https://windhawk.net/)
+- [librime](https://github.com/rime/librime)
+- [rime-ice（雾凇拼音）](https://github.com/iDvel/rime-ice)

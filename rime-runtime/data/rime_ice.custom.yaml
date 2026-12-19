@@ -1,0 +1,21 @@
+# ms-pinyin-rime patch over upstream rime-ice (no_lua_schema/rime_ice.schema.yaml)
+# Keeps upstream schema untouched; trims radical_pinyin and unbundled s2t traditionalize for minimal runtime.
+patch:
+  schema/dependencies:
+    - melt_eng
+  engine/segmentors:
+    - ascii_segmentor
+    - matcher
+    - abc_segmentor
+    - punct_segmentor
+    - fallback_segmentor
+  engine/translators:
+    - punct_translator
+    - script_translator
+    - table_translator@custom_phrase
+    - table_translator@melt_eng
+    - table_translator@cn_en
+  engine/filters:
+    - simplifier@emoji
+    - uniquifier
+  recognizer/patterns/radical_lookup: null
