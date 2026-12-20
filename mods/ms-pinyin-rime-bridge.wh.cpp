@@ -321,6 +321,8 @@ enum class ReqOp : uint32_t {
     Highlight = 7,
     LoadMore = 8,
     SyncOptions = 9,
+    ChangePage = 10,
+    SelectChar = 11,
 };
 
 enum OptionBits : uint32_t {
@@ -727,8 +729,29 @@ void AppendBytes(std::vector<uint8_t>& buf, const void* data, size_t len) {
     buf.insert(buf.end(), p, p + len);
 }
 
-std::vector<uint8_t> BuildStateResponseLocked(bool handled, bool includeCandidates = true) {
-    std::string commitText;
+std::string ExtractUtf8EdgeChar(const std::string& s, bool last) {
+    if (s.empty()) {
+        return {};
+    }
+    if (!last) {
+        size_t len = 1;
+        while (len < s.size() && (static_cast<unsigned char>(s[len]) & 0xC0u) == 0x80u) {
+            ++len;
+        }
+        return s.substr(0, len);
+    }
+    size_t pos = s.size() - 1;
+    while (pos > 0 && (static_cast<unsigned char>(s[pos]) & 0xC0u) == 0x80u) {
+        --pos;
+    }
+    return s.substr(pos);
+}
+
+std::vector<uint8_t> BuildStateResponseLocked(
+    bool handled,
+    bool includeCandidates = true,
+    const std::string& overrideCommit = {}) {
+    std::string commitText = overrideCommit;
     std::string preeditText;
     struct CandEntry {
         std::string text;
@@ -745,7 +768,7 @@ std::vector<uint8_t> BuildStateResponseLocked(bool handled, bool includeCandidat
     if (g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed)) {
         RIME_STRUCT(RimeCommit, commit);
         if (g_rimeApi->get_commit(g_sessionId, &commit)) {
-            if (commit.text) {
+            if (commit.text && commitText.empty()) {
                 commitText = commit.text;
             }
             g_rimeApi->free_commit(&commit);
@@ -872,6 +895,7 @@ std::vector<uint8_t> HandleBridgeRequest(const BridgeRequest& req) {
 
     bool handled = false;
     bool includeCandidates = true;
+    std::string overrideCommit;
     if (req.magic == kProtoMagic && req.version == kProtoVersion) {
         switch (static_cast<ReqOp>(req.op)) {
             case ReqOp::Ping:
@@ -996,10 +1020,85 @@ std::vector<uint8_t> HandleBridgeRequest(const BridgeRequest& req) {
                 }
                 break;
             }
+
+            case ReqOp::ChangePage:
+                if (g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed) &&
+                    g_rimeApi->change_page) {
+                    Bool moved = g_rimeApi->change_page(g_sessionId, req.arg1 != 0 ? 1 : 0);
+                    handled = true;
+                    if (g_logVerbose.load(std::memory_order_relaxed)) {
+                        Wh_Log(L"[Bridge][ChangePage] backward=%u -> moved=%d", req.arg1, moved);
+                    }
+                }
+                break;
+
+            case ReqOp::SelectChar:
+                if (g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed)) {
+                    RIME_STRUCT(RimeContext, ctx);
+                    std::string selectedCand;
+                    std::string commitPreview;
+                    if (g_rimeApi->get_context(g_sessionId, &ctx)) {
+                        if (ctx.menu.num_candidates > 0 && ctx.menu.candidates) {
+                            int hi = ctx.menu.highlighted_candidate_index;
+                            if (hi < 0 || hi >= ctx.menu.num_candidates) {
+                                hi = 0;
+                            }
+                            if (ctx.menu.candidates[hi].text) {
+                                selectedCand = ctx.menu.candidates[hi].text;
+                            }
+                        }
+                        if (ctx.commit_text_preview) {
+                            commitPreview = ctx.commit_text_preview;
+                        }
+                        g_rimeApi->free_context(&ctx);
+                    }
+
+                    if (!selectedCand.empty()) {
+                        std::string selectedChar = ExtractUtf8EdgeChar(selectedCand, req.arg1 != 0);
+                        std::string rawInput;
+                        if (g_rimeApi->get_input) {
+                            const char* inp = g_rimeApi->get_input(g_sessionId);
+                            if (inp) {
+                                rawInput = inp;
+                            }
+                        }
+                        size_t caretPos = g_rimeApi->get_caret_pos ? g_rimeApi->get_caret_pos(g_sessionId) : rawInput.size();
+                        if (caretPos > rawInput.size()) {
+                            caretPos = rawInput.size();
+                        }
+
+                        std::string part2;
+                        size_t pos = commitPreview.find(selectedCand);
+                        if (pos != std::string::npos) {
+                            overrideCommit = commitPreview.substr(0, pos) + selectedChar;
+                            part2 = commitPreview.substr(pos + selectedCand.size());
+                            if (caretPos < rawInput.size()) {
+                                part2 += rawInput.substr(caretPos);
+                            }
+                        } else {
+                            overrideCommit = selectedChar;
+                        }
+
+                        g_rimeApi->clear_composition(g_sessionId);
+                        g_lastPreeditUtf8.clear();
+                        g_candFetchLimit = kDefaultCandFetchLimit;
+                        if (!part2.empty() && g_rimeApi->set_input) {
+                            g_rimeApi->set_input(g_sessionId, part2.c_str());
+                        }
+                        handled = true;
+                        if (g_logVerbose.load(std::memory_order_relaxed)) {
+                            Wh_Log(L"[Bridge][SelectChar] last=%u commit='%s' rem='%s'",
+                                   req.arg1,
+                                   Utf8ToWide(overrideCommit.c_str()).c_str(),
+                                   Utf8ToWide(part2.c_str()).c_str());
+                        }
+                    }
+                }
+                break;
         }
     }
 
-    std::vector<uint8_t> resp = BuildStateResponseLocked(handled, includeCandidates);
+    std::vector<uint8_t> resp = BuildStateResponseLocked(handled, includeCandidates, overrideCommit);
     ReleaseSRWLockExclusive(&g_rimeLock);
     return resp;
 }

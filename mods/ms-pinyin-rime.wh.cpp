@@ -32,9 +32,6 @@
 - pipeTimeoutMs: 150
   $name: 后端通信超时阈值 (毫秒)
   $description: 超过该时间未收到后端响应时自动熔断并降级回原生微软拼音
-- shiftToggleAscii: true
-  $name: 单按 Shift 同步切换中英直通
-  $description: 非组字状态下轻按 Shift 时同步切换英文直通模式（与任务栏中/英图标保持一致）
 - showComments: true
   $name: 显示候选词附注 (Comment)
   $description: 若 Rime 候选带 comment（如错音错字提示、反查注音），拼接显示在候选文本后
@@ -89,6 +86,8 @@ enum class ReqOp : uint32_t {
     Highlight = 7,
     LoadMore = 8,
     SyncOptions = 9,
+    ChangePage = 10,
+    SelectChar = 11,
 };
 
 enum OptionBits : uint32_t {
@@ -162,7 +161,6 @@ struct ParsedResponse {
 struct FrontendSettings {
     std::atomic<bool> enabled{true};
     std::atomic<uint32_t> pipeTimeoutMs{150};
-    std::atomic<bool> shiftToggleAscii{true};
     std::atomic<bool> showComments{true};
     std::atomic<bool> logVerbose{false};
 };
@@ -178,14 +176,12 @@ void LoadSettings() {
         timeout = 2000;
     }
     g_settings.pipeTimeoutMs.store(static_cast<uint32_t>(timeout), std::memory_order_relaxed);
-    g_settings.shiftToggleAscii.store(Wh_GetIntSetting(L"shiftToggleAscii") != 0, std::memory_order_relaxed);
     g_settings.showComments.store(Wh_GetIntSetting(L"showComments") != 0, std::memory_order_relaxed);
     g_settings.logVerbose.store(Wh_GetIntSetting(L"logVerbose") != 0, std::memory_order_relaxed);
 
-    Wh_Log(L"[Settings] enabled=%d timeoutMs=%u shiftToggle=%d comments=%d verbose=%d",
+    Wh_Log(L"[Settings] enabled=%d timeoutMs=%u comments=%d verbose=%d",
            g_settings.enabled.load() ? 1 : 0,
            g_settings.pipeTimeoutMs.load(),
-           g_settings.shiftToggleAscii.load() ? 1 : 0,
            g_settings.showComments.load() ? 1 : 0,
            g_settings.logVerbose.load() ? 1 : 0);
 }
@@ -199,7 +195,6 @@ SRWLOCK g_stateLock = SRWLOCK_INIT;
 std::atomic<bool> g_isComposing{false};
 std::atomic<bool> g_asciiMode{false};
 bool g_swallowedVks[256] = {};
-bool g_shiftTapPending = false;
 std::wstring g_lastPreedit;
 
 SRWLOCK g_pipeLock = SRWLOCK_INIT;
@@ -213,6 +208,17 @@ std::atomic<int32_t> g_desiredTraditional{-1};
 std::atomic<int32_t> g_syncedTraditional{-1};
 std::atomic<int32_t> g_desiredAsciiPunct{-1};
 std::atomic<int32_t> g_syncedAsciiPunct{-1};
+std::atomic<int32_t> g_desiredFullShape{-1};
+std::atomic<int32_t> g_syncedFullShape{-1};
+
+enum PagingKeyBits : uint32_t {
+    kPagingMinusEqual = 1u << 0,      // - / =  (nibble 0x0F00 == 0)
+    kPagingCommaPeriod = 1u << 1,     // , / .  (nibble 0x00F0 == 0)
+    kPagingSquareBrackets = 1u << 2,  // [ / ]  (nibble 0x000F == 0)
+};
+
+std::atomic<uint32_t> g_nativePagingKeys{kPagingMinusEqual};
+std::atomic<uint32_t> g_nativePhraseCharMode{0};  // 0=off, 1=-/=, 2=[/]
 std::atomic<void*> g_activeProcessorContext{nullptr};
 std::atomic<uint32_t> g_lastSubmittedCandCount{0};
 std::atomic<uint32_t> g_lastSubmittedPageSize{5};
@@ -446,6 +452,7 @@ bool EnsurePipeConnectedLocked() {
     g_syncedPageSize.store(0, std::memory_order_release);
     g_syncedTraditional.store(-1, std::memory_order_release);
     g_syncedAsciiPunct.store(-1, std::memory_order_release);
+    g_syncedFullShape.store(-1, std::memory_order_release);
     Wh_Log(L"[Pipe] Connected to %s", kPipeName);
     return true;
 }
@@ -703,6 +710,14 @@ EditBuf_RefreshComposition_t EditBuf_RefreshComposition_Original = nullptr;
 using ImeSettingHelper_GetCWCandidateCountSetting_t = HRESULT(__cdecl*)(unsigned long* pCount);
 ImeSettingHelper_GetCWCandidateCountSetting_t ImeSettingHelper_GetCWCandidateCountSetting = nullptr;
 
+using ImeSettingHelper_GetCWCandidateSwitchKeySetting_t = HRESULT(__cdecl*)(unsigned long* pSetting);
+ImeSettingHelper_GetCWCandidateSwitchKeySetting_t ImeSettingHelper_GetCWCandidateSwitchKeySetting = nullptr;
+
+using ImeSettingHelper_GetImeSettingUlong_t = HRESULT(__cdecl*)(unsigned int settingId, unsigned long* pValue);
+ImeSettingHelper_GetImeSettingUlong_t ImeSettingHelper_GetImeSettingUlong = nullptr;
+
+constexpr unsigned int kChxImeSettingId_CharInputByPhraseKey = 0x15;
+
 using ImeSettingHelper_GetImeOutputCharset_t = HRESULT(__cdecl*)(unsigned long* pCharset);
 ImeSettingHelper_GetImeOutputCharset_t ImeSettingHelper_GetImeOutputCharset = nullptr;
 
@@ -721,8 +736,77 @@ ProcCtx_SetConversionMode_t ProcCtx_SetConversionMode_Original = nullptr;
 using ProcCtx_ToggleInputMode_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned long modeFlag);
 ProcCtx_ToggleInputMode_t ProcCtx_ToggleInputMode_Original = nullptr;
 
-using ProcCtx_IsChinesePunctuation_t = HRESULT(WH_THISCALL*)(THIS_DECL);
-ProcCtx_IsChinesePunctuation_t ProcCtx_IsChinesePunctuation = nullptr;
+using ProcCtx_SetFocus_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA bool hasFocus, void* pEditBufClient);
+ProcCtx_SetFocus_t ProcCtx_SetFocus_Original = nullptr;
+
+using ProcCtx_BoolQuery_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+ProcCtx_BoolQuery_t ProcCtx_IsChinesePunctuation = nullptr;
+ProcCtx_BoolQuery_t ProcCtx_IsFullShape = nullptr;
+ProcCtx_BoolQuery_t ProcCtx_IsEnglishMode = nullptr;
+ProcCtx_BoolQuery_t ProcCtx_IsPasswordInput = nullptr;
+ProcCtx_BoolQuery_t ProcCtx_IsSecureMode = nullptr;
+
+HRESULT CallProcCtxBoolQuery(void* pProcCtx, ProcCtx_BoolQuery_t fn, size_t vtblSlot) {
+    if (!pProcCtx) {
+        return E_FAIL;
+    }
+    if (fn) {
+        return fn(
+#ifdef _WIN64
+            pProcCtx
+#else
+            pProcCtx, nullptr
+#endif
+        );
+    }
+    void** vtbl = *reinterpret_cast<void***>(pProcCtx);
+    if (vtbl && vtbl[vtblSlot]) {
+        using VtblQuery_t = HRESULT(WINAPI*)(void*);
+        return reinterpret_cast<VtblQuery_t>(vtbl[vtblSlot])(pProcCtx);
+    }
+    return E_FAIL;
+}
+
+void UpdateNativeEnglishMode(bool isEnglish, const wchar_t* source) {
+    bool prev = g_asciiMode.exchange(isEnglish, std::memory_order_acq_rel);
+    if (prev != isEnglish) {
+        Wh_Log(L"[Sync] %s -> englishMode=%d (prev=%d)", source, isEnglish ? 1 : 0, prev ? 1 : 0);
+    }
+}
+
+void RefreshNativeEnglishMode(void* pProcCtx, const wchar_t* source) {
+    // IProcessorContext::IsEnglishMode is vtbl[15] (+0x78) on ChxIME::ProcessorContext
+    HRESULT hr = CallProcCtxBoolQuery(pProcCtx, ProcCtx_IsEnglishMode, 15);
+    if (hr == S_OK || hr == S_FALSE) {
+        UpdateNativeEnglishMode(hr == S_OK, source);
+    }
+}
+
+bool IsNativeEnglishMode(void* pProcCtx) {
+    if (pProcCtx) {
+        HRESULT hr = CallProcCtxBoolQuery(pProcCtx, ProcCtx_IsEnglishMode, 15);
+        if (hr == S_OK || hr == S_FALSE) {
+            bool isEng = (hr == S_OK);
+            UpdateNativeEnglishMode(isEng, L"IsEnglishMode");
+            return isEng;
+        }
+    }
+    return g_asciiMode.load(std::memory_order_acquire);
+}
+
+bool IsNativePasswordOrSecureInput(void* pProcCtx) {
+    if (!pProcCtx) {
+        return false;
+    }
+    // IProcessorContext::IsPasswordInput = vtbl[12] (+0x60), IsSecureMode = vtbl[21] (+0xa8)
+    if (CallProcCtxBoolQuery(pProcCtx, ProcCtx_IsPasswordInput, 12) == S_OK) {
+        return true;
+    }
+    if (CallProcCtxBoolQuery(pProcCtx, ProcCtx_IsSecureMode, 21) == S_OK) {
+        return true;
+    }
+    return false;
+}
 
 void UpdateDesiredAsciiPunct(int32_t asciiPunct, const wchar_t* source) {
     int32_t prev = g_desiredAsciiPunct.exchange(asciiPunct, std::memory_order_acq_rel);
@@ -732,28 +816,25 @@ void UpdateDesiredAsciiPunct(int32_t asciiPunct, const wchar_t* source) {
 }
 
 void RefreshNativePunctuation(void* pProcCtx) {
-    if (!pProcCtx) {
-        return;
-    }
-    HRESULT hr = E_FAIL;
-    if (ProcCtx_IsChinesePunctuation) {
-        hr = ProcCtx_IsChinesePunctuation(
-#ifdef _WIN64
-            pProcCtx
-#else
-            pProcCtx, nullptr
-#endif
-        );
-    } else {
-        // Fallback: IProcessorContext::IsChinesePunctuation is vtbl[17] (+0x88) on ChxIME::ProcessorContext
-        void** vtbl = *reinterpret_cast<void***>(pProcCtx);
-        if (vtbl && vtbl[17]) {
-            using IsChinesePunctVtbl_t = HRESULT(WINAPI*)(void*);
-            hr = reinterpret_cast<IsChinesePunctVtbl_t>(vtbl[17])(pProcCtx);
-        }
-    }
+    // IProcessorContext::IsChinesePunctuation is vtbl[17] (+0x88) on ChxIME::ProcessorContext
+    HRESULT hr = CallProcCtxBoolQuery(pProcCtx, ProcCtx_IsChinesePunctuation, 17);
     if (hr == S_OK || hr == S_FALSE) {
         UpdateDesiredAsciiPunct((hr == S_OK) ? 0 : 1, L"IsChinesePunctuation");
+    }
+}
+
+void UpdateDesiredFullShape(int32_t fullShape, const wchar_t* source) {
+    int32_t prev = g_desiredFullShape.exchange(fullShape, std::memory_order_acq_rel);
+    if (prev != fullShape) {
+        Wh_Log(L"[Sync] %s -> full_shape=%d (prev=%d)", source, fullShape, prev);
+    }
+}
+
+void RefreshNativeFullShape(void* pProcCtx) {
+    // IProcessorContext::IsFullShape is vtbl[16] (+0x80) on ChxIME::ProcessorContext (S_OK = full shape)
+    HRESULT hr = CallProcCtxBoolQuery(pProcCtx, ProcCtx_IsFullShape, 16);
+    if (hr == S_OK || hr == S_FALSE) {
+        UpdateDesiredFullShape((hr == S_OK) ? 1 : 0, L"IsFullShape");
     }
 }
 
@@ -769,6 +850,71 @@ void RefreshNativeCandidateCount() {
             Wh_Log(L"[Sync] Native candidate count=%lu (prev=%u)", count, prev);
         }
     }
+}
+
+void RefreshNativePagingAndPhraseKeys() {
+    if (ImeSettingHelper_GetCWCandidateSwitchKeySetting) {
+        unsigned long raw = 0;
+        if (SUCCEEDED(ImeSettingHelper_GetCWCandidateSwitchKeySetting(&raw))) {
+            uint32_t mask = 0;
+            if ((raw & 0x0F00u) == 0) mask |= kPagingMinusEqual;
+            if ((raw & 0x00F0u) == 0) mask |= kPagingCommaPeriod;
+            if ((raw & 0x000Fu) == 0) mask |= kPagingSquareBrackets;
+            uint32_t prev = g_nativePagingKeys.exchange(mask, std::memory_order_acq_rel);
+            if (prev != mask) {
+                Wh_Log(L"[Sync] Native paging keys raw=0x%04lX -> mask=0x%X (-/==%d ,/.=%d [/]=%d)",
+                       raw, mask,
+                       (mask & kPagingMinusEqual) ? 1 : 0,
+                       (mask & kPagingCommaPeriod) ? 1 : 0,
+                       (mask & kPagingSquareBrackets) ? 1 : 0);
+            }
+        }
+    }
+
+    if (ImeSettingHelper_GetImeSettingUlong) {
+        unsigned long mode = 0;
+        if (SUCCEEDED(ImeSettingHelper_GetImeSettingUlong(kChxImeSettingId_CharInputByPhraseKey, &mode))) {
+            uint32_t clamped = (mode <= 2) ? static_cast<uint32_t>(mode) : 0u;
+            uint32_t prev = g_nativePhraseCharMode.exchange(clamped, std::memory_order_acq_rel);
+            if (prev != clamped) {
+                Wh_Log(L"[Sync] Native CharInputByPhrase mode=%u (prev=%u; 0=off 1=-/= 2=[/])",
+                       clamped, prev);
+            }
+        }
+    }
+}
+
+bool TryResolveNativeComposingAction(uint32_t keysym, ReqOp& outOp, uint32_t& outArg1) {
+    uint32_t paging = g_nativePagingKeys.load(std::memory_order_acquire);
+    // Paging keys take priority over CharInputByPhrase even if registry settings overlap
+    if ((paging & kPagingMinusEqual) && (keysym == '-' || keysym == '=')) {
+        outOp = ReqOp::ChangePage;
+        outArg1 = (keysym == '-') ? 1u : 0u;  // 1=backward (prev), 0=forward (next)
+        return true;
+    }
+    if ((paging & kPagingCommaPeriod) && (keysym == ',' || keysym == '.')) {
+        outOp = ReqOp::ChangePage;
+        outArg1 = (keysym == ',') ? 1u : 0u;
+        return true;
+    }
+    if ((paging & kPagingSquareBrackets) && (keysym == '[' || keysym == ']')) {
+        outOp = ReqOp::ChangePage;
+        outArg1 = (keysym == '[') ? 1u : 0u;
+        return true;
+    }
+
+    uint32_t phraseMode = g_nativePhraseCharMode.load(std::memory_order_acquire);
+    if (phraseMode == 1 && (keysym == '-' || keysym == '=')) {
+        outOp = ReqOp::SelectChar;
+        outArg1 = (keysym == '=') ? 1u : 0u;  // 0=first char, 1=last char
+        return true;
+    }
+    if (phraseMode == 2 && (keysym == '[' || keysym == ']')) {
+        outOp = ReqOp::SelectChar;
+        outArg1 = (keysym == ']') ? 1u : 0u;  // 0=first char, 1=last char
+        return true;
+    }
+    return false;
 }
 
 void RefreshNativeOutputCharset() {
@@ -811,8 +957,10 @@ void SyncOptionsIfNeeded() {
     }
     if (void* pProcCtx = g_activeProcessorContext.load(std::memory_order_acquire)) {
         RefreshNativePunctuation(pProcCtx);
+        RefreshNativeFullShape(pProcCtx);
     }
     int32_t desiredPunct = g_desiredAsciiPunct.load(std::memory_order_acquire);
+    int32_t desiredFullShape = g_desiredFullShape.load(std::memory_order_acquire);
 
     uint32_t validMask = 0;
     uint32_t valueMask = 0;
@@ -828,6 +976,12 @@ void SyncOptionsIfNeeded() {
             valueMask |= kOptAsciiPunct;
         }
     }
+    if (desiredFullShape >= 0 && desiredFullShape != g_syncedFullShape.load(std::memory_order_acquire)) {
+        validMask |= kOptFullShape;
+        if (desiredFullShape != 0) {
+            valueMask |= kOptFullShape;
+        }
+    }
     if (validMask == 0) {
         return;
     }
@@ -841,8 +995,11 @@ void SyncOptionsIfNeeded() {
         if (validMask & kOptAsciiPunct) {
             g_syncedAsciiPunct.store(desiredPunct, std::memory_order_release);
         }
-        Wh_Log(L"[Sync] Synced Rime options valid=0x%X value=0x%X (trad=%d ascii_punct=%d)",
-               validMask, valueMask, desiredTrad, desiredPunct);
+        if (validMask & kOptFullShape) {
+            g_syncedFullShape.store(desiredFullShape, std::memory_order_release);
+        }
+        Wh_Log(L"[Sync] Synced Rime options valid=0x%X value=0x%X (trad=%d ascii_punct=%d full_shape=%d)",
+               validMask, valueMask, desiredTrad, desiredPunct, desiredFullShape);
     }
 }
 
@@ -1335,21 +1492,6 @@ HRESULT WH_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* pK
         return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
     }
 
-    // Track standalone Shift tap for syncing Chinese/English bypass with MS Pinyin
-    if (key.virtualKey == VK_SHIFT || key.virtualKey == VK_LSHIFT || key.virtualKey == VK_RSHIFT) {
-        if (g_settings.shiftToggleAscii.load(std::memory_order_relaxed) &&
-            !g_isComposing.load(std::memory_order_acquire)) {
-            AcquireSRWLockExclusive(&g_stateLock);
-            g_shiftTapPending = true;
-            ReleaseSRWLockExclusive(&g_stateLock);
-        }
-        return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
-    } else if (g_shiftTapPending) {
-        AcquireSRWLockExclusive(&g_stateLock);
-        g_shiftTapPending = false;
-        ReleaseSRWLockExclusive(&g_stateLock);
-    }
-
     if (IsModifierVk(key.virtualKey)) {
         return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
     }
@@ -1360,16 +1502,40 @@ HRESULT WH_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* pK
     bool shiftDown = IsContextKeyDown(pContext, VK_SHIFT);
     bool capsOn = IsContextKeyLocked(pContext, VK_CAPITAL);
     bool composing = g_isComposing.load(std::memory_order_acquire);
+    void* pProcCtx = g_activeProcessorContext.load(std::memory_order_acquire);
 
-    // Always bypass Win shortcuts; bypass Ctrl/Alt/CapsLock/English mode when not composing
-    if (winDown || (!composing && (ctrlDown || altDown || capsOn ||
-                                   g_asciiMode.load(std::memory_order_acquire)))) {
+    // Always bypass password/PIN/secure input fields so sensitive input never enters Rime
+    if (IsNativePasswordOrSecureInput(pProcCtx)) {
+        if (composing) {
+            void* pEditBuf = g_activeEditBufferClient.load(std::memory_order_acquire);
+            CancelCompositionViaEditBuffer(pEditBuf);
+            ParsedResponse clearResp;
+            SendBridgeRequest(ReqOp::Clear, 0, 0, 0, clearResp);
+            HideRimeCandidates();
+            g_isComposing.store(false, std::memory_order_release);
+        }
+        return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
+    }
+
+    bool englishMode = IsNativeEnglishMode(pProcCtx);
+    bool isShiftSpace = (key.virtualKey == VK_SPACE) && shiftDown && !ctrlDown && !altDown;
+
+    // Always bypass Win shortcuts; bypass Ctrl/Alt/CapsLock/English mode/Shift+Space when not composing
+    if (winDown || (!composing && (ctrlDown || altDown || capsOn || englishMode || isShiftSpace))) {
         return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
     }
 
     uint32_t keysym = MapVkToKeysym(key, shiftDown);
     if (keysym == 0) {
         return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
+    }
+
+    ReqOp directOp = ReqOp::Key;
+    uint32_t directArg1 = 0;
+    bool useDirectAction = false;
+    if (composing && !ctrlDown && !altDown && !shiftDown &&
+        g_lastSubmittedCandCount.load(std::memory_order_acquire) > 0) {
+        useDirectAction = TryResolveNativeComposingAction(keysym, directOp, directArg1);
     }
 
     uint32_t mask = 0;
@@ -1384,7 +1550,9 @@ HRESULT WH_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* pK
     SyncOptionsIfNeeded();
 
     ParsedResponse resp;
-    bool rpcOk = SendBridgeRequest(ReqOp::Key, keysym, mask, key.virtualKey, resp);
+    bool rpcOk = useDirectAction
+                     ? SendBridgeRequest(directOp, directArg1, 0, key.virtualKey, resp)
+                     : SendBridgeRequest(ReqOp::Key, keysym, mask, key.virtualKey, resp);
     if (!rpcOk || !resp.valid || !resp.isReady) {
         // Fail-open to native Microsoft Pinyin
         if (composing) {
@@ -1426,25 +1594,6 @@ HRESULT WH_THISCALL Host_OnKeyUp_Hook(THIS_DECL_COMMA void* pContext, void* pKey
     }
 
     CoreKeyInfo key = ReadCoreTextKeyEventArgs(pKeyEventArgs);
-    if (key.valid &&
-        (key.virtualKey == VK_SHIFT || key.virtualKey == VK_LSHIFT || key.virtualKey == VK_RSHIFT)) {
-        bool toggleNow = false;
-        AcquireSRWLockExclusive(&g_stateLock);
-        if (g_shiftTapPending) {
-            g_shiftTapPending = false;
-            toggleNow = true;
-        }
-        ReleaseSRWLockExclusive(&g_stateLock);
-
-        if (toggleNow && g_settings.shiftToggleAscii.load(std::memory_order_relaxed) &&
-            !g_isComposing.load(std::memory_order_acquire)) {
-            bool nextAscii = !g_asciiMode.load(std::memory_order_acquire);
-            g_asciiMode.store(nextAscii, std::memory_order_release);
-            Wh_Log(L"[Mode] Shift tap -> asciiMode=%d", nextAscii ? 1 : 0);
-        }
-        return Host_OnKeyUp_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
-    }
-
     bool swallowed = false;
     if (key.valid && key.virtualKey < 256) {
         AcquireSRWLockExclusive(&g_stateLock);
@@ -1465,7 +1614,6 @@ HRESULT WH_THISCALL Host_OnFocusRemoved_Hook(THIS_DECL_COMMA void* pContext, voi
     bool wasComposing = g_isComposing.exchange(false, std::memory_order_acq_rel);
     AcquireSRWLockExclusive(&g_stateLock);
     ZeroMemory(g_swallowedVks, sizeof(g_swallowedVks));
-    g_shiftTapPending = false;
     g_lastPreedit.clear();
     ReleaseSRWLockExclusive(&g_stateLock);
 
@@ -1539,6 +1687,7 @@ HRESULT __cdecl ImeSettingHelper_SetImeOutputCharset_Hook(unsigned long charset)
 HRESULT WH_THISCALL ImeConfigMgr_OnUpdate_Hook(THIS_DECL) {
     HRESULT hr = ImeConfigMgr_OnUpdate_Original(THIS_PASS);
     RefreshNativeCandidateCount();
+    RefreshNativePagingAndPhraseKeys();
     RefreshNativeOutputCharset();
     return hr;
 }
@@ -1547,15 +1696,21 @@ HRESULT WH_THISCALL ProcCtx_RefreshImeSettings_Hook(THIS_DECL) {
     g_activeProcessorContext.store(pThis, std::memory_order_release);
     HRESULT hr = ProcCtx_RefreshImeSettings_Original(THIS_PASS);
     RefreshNativeCandidateCount();
+    RefreshNativePagingAndPhraseKeys();
     RefreshNativeOutputCharset();
+    RefreshNativeEnglishMode(pThis, L"RefreshImeSettings");
     RefreshNativePunctuation(pThis);
+    RefreshNativeFullShape(pThis);
     return hr;
 }
 
 HRESULT WH_THISCALL ProcCtx_SetConversionMode_Hook(THIS_DECL_COMMA unsigned long mode) {
     g_activeProcessorContext.store(pThis, std::memory_order_release);
     HRESULT hr = ProcCtx_SetConversionMode_Original(THIS_PASS_COMMA mode);
-    // Bit 7 (0x80, IME_CMODE_SYMBOL) = Chinese punctuation in ChxIME::ProcessorContext::SetConversionMode
+    // Bit 0 (0x01, IME_CMODE_NATIVE) = Chinese mode; Bit 3 (0x08, IME_CMODE_FULLSHAPE) = FullShape;
+    // Bit 7 (0x80, IME_CMODE_SYMBOL) = Chinese punctuation
+    UpdateNativeEnglishMode((mode & 0x01u) == 0, L"SetConversionMode");
+    UpdateDesiredFullShape((mode & 0x08u) ? 1 : 0, L"SetConversionMode");
     int32_t asciiPunct = (mode & 0x80u) ? 0 : 1;
     UpdateDesiredAsciiPunct(asciiPunct, L"SetConversionMode");
     return hr;
@@ -1564,7 +1719,20 @@ HRESULT WH_THISCALL ProcCtx_SetConversionMode_Hook(THIS_DECL_COMMA unsigned long
 HRESULT WH_THISCALL ProcCtx_ToggleInputMode_Hook(THIS_DECL_COMMA unsigned long modeFlag) {
     g_activeProcessorContext.store(pThis, std::memory_order_release);
     HRESULT hr = ProcCtx_ToggleInputMode_Original(THIS_PASS_COMMA modeFlag);
+    RefreshNativeEnglishMode(pThis, L"ToggleInputMode");
     RefreshNativePunctuation(pThis);
+    RefreshNativeFullShape(pThis);
+    return hr;
+}
+
+HRESULT WH_THISCALL ProcCtx_SetFocus_Hook(THIS_DECL_COMMA bool hasFocus, void* pEditBufClient) {
+    g_activeProcessorContext.store(pThis, std::memory_order_release);
+    HRESULT hr = ProcCtx_SetFocus_Original(THIS_PASS_COMMA hasFocus, pEditBufClient);
+    if (hasFocus) {
+        RefreshNativeEnglishMode(pThis, L"SetFocus");
+        RefreshNativePunctuation(pThis);
+        RefreshNativeFullShape(pThis);
+    }
     return hr;
 }
 
@@ -1740,6 +1908,22 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
         },
         {
             {
+                LR"(long __cdecl ImeSettingHelper::GetCWCandidateSwitchKeySetting(unsigned long *))",
+            },
+            &ImeSettingHelper_GetCWCandidateSwitchKeySetting,
+            static_cast<ImeSettingHelper_GetCWCandidateSwitchKeySetting_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(long __cdecl ImeSettingHelper::GetImeSetting(enum ChxImeSettingId,unsigned long *))",
+            },
+            &ImeSettingHelper_GetImeSettingUlong,
+            static_cast<ImeSettingHelper_GetImeSettingUlong_t>(nullptr),
+            true,
+        },
+        {
+            {
                 LR"(long __cdecl ImeSettingHelper::GetImeOutputCharset(unsigned long *))",
             },
             &ImeSettingHelper_GetImeOutputCharset,
@@ -1788,13 +1972,65 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
         },
         {
             {
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::SetFocus(bool,struct ChxIME::IEditBufferClient2 *))",
+            },
+            &ProcCtx_SetFocus_Original,
+            ProcCtx_SetFocus_Hook,
+            true,
+        },
+        {
+            {
                 LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsChinesePunctuation(void)const)",
                 LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsChinesePunctuation(void)const )",
                 LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsChinesePunctuation(void) const)",
                 LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsChinesePunctuation(void) const )",
             },
             &ProcCtx_IsChinesePunctuation,
-            static_cast<ProcCtx_IsChinesePunctuation_t>(nullptr),
+            static_cast<ProcCtx_BoolQuery_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsFullShape(void)const)",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsFullShape(void)const )",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsFullShape(void) const)",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsFullShape(void) const )",
+            },
+            &ProcCtx_IsFullShape,
+            static_cast<ProcCtx_BoolQuery_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsEnglishMode(void)const)",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsEnglishMode(void)const )",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsEnglishMode(void) const)",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsEnglishMode(void) const )",
+            },
+            &ProcCtx_IsEnglishMode,
+            static_cast<ProcCtx_BoolQuery_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsPasswordInput(void)const)",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsPasswordInput(void)const )",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsPasswordInput(void) const)",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsPasswordInput(void) const )",
+            },
+            &ProcCtx_IsPasswordInput,
+            static_cast<ProcCtx_BoolQuery_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsSecureMode(void)const)",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsSecureMode(void)const )",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsSecureMode(void) const)",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsSecureMode(void) const )",
+            },
+            &ProcCtx_IsSecureMode,
+            static_cast<ProcCtx_BoolQuery_t>(nullptr),
             true,
         },
     };
@@ -1804,9 +2040,10 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
         g_inputServiceHooked.store(true, std::memory_order_release);
     }
     RefreshNativeCandidateCount();
+    RefreshNativePagingAndPhraseKeys();
     RefreshNativeOutputCharset();
 
-    Wh_Log(L"[Init] HookSymbols ok=%d | Key=%d/%d Edit=%d/%d/%d/%d Cand=%d/%d/%d/%d/%d/%d Cfg=%d/%d/%d/%d/%d/%d/%d/%d(n=%u,trad=%d)",
+    Wh_Log(L"[Init] HookSymbols ok=%d | Key=%d/%d Edit=%d/%d/%d/%d Cand=%d/%d/%d/%d/%d/%d Cfg=%d/%d/%d/%d/%d/%d/%d/%d/%d/%d(n=%u,trad=%d,pg=0x%X,ph=%u)",
            ok ? 1 : 0,
            Host_OnKeyDown_Original != nullptr,
            Host_OnKeyUp_Original != nullptr,
@@ -1821,15 +2058,19 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
            CandItem_SetDisplayString != nullptr,
            CandList_AddItem != nullptr,
            ImeSettingHelper_GetCWCandidateCountSetting != nullptr,
+           ImeSettingHelper_GetCWCandidateSwitchKeySetting != nullptr,
+           ImeSettingHelper_GetImeSettingUlong != nullptr,
            ImeSettingHelper_GetImeOutputCharset != nullptr,
            ImeSettingHelper_SetImeOutputCharset_Original != nullptr,
            ImeConfigMgr_OnUpdate_Original != nullptr,
            ProcCtx_RefreshImeSettings_Original != nullptr,
            ProcCtx_SetConversionMode_Original != nullptr,
            ProcCtx_ToggleInputMode_Original != nullptr,
-           ProcCtx_IsChinesePunctuation != nullptr,
+           ProcCtx_SetFocus_Original != nullptr,
            g_desiredPageSize.load(std::memory_order_relaxed),
-           g_desiredTraditional.load(std::memory_order_relaxed));
+           g_desiredTraditional.load(std::memory_order_relaxed),
+           g_nativePagingKeys.load(std::memory_order_relaxed),
+           g_nativePhraseCharMode.load(std::memory_order_relaxed));
 
     ReleaseSRWLockExclusive(&g_initLock);
     return ok;
