@@ -12,8 +12,8 @@
 ## 一、总体架构：双 Windhawk Mod 解耦开发（后期可一键拼装单 Mod）
 
 彻底取消独立的 `rime-bridge.exe`、取消 CMake/MSBuild 工程。开发期拆分为 **2 个职责独立的 Windhawk Mod**，改后端桥接逻辑重编译时**完全不惊动 `ctfmon.exe`**；后期若追求单文件安装，再通过简单拼装合并为单 Mod 即可：
-- **`ms-pinyin-rime.wh.cpp`**（`@include ctfmon.exe`）：前端薄外壳，负责按键截停、TSF3 预编辑/上屏与原生候选窗渲染。
-- **`ms-pinyin-rime-bridge.wh.cpp`**（`@include windhawk.exe`）：Windhawk Tool Mod，运行在 Windhawk 托管的隔离进程 `windhawk.exe -tool-mod` 中，承载 `librime` 引擎与 Named Pipe 服务端。
+- **`mods/ms-pinyin-rime.wh.cpp`**（`@include ctfmon.exe`）：前端薄外壳，负责按键截停、TSF3 预编辑/上屏、原生候选窗渲染与微软拼音原生状态同步。
+- **`mods/ms-pinyin-rime-bridge.wh.cpp`**（`@include windhawk.exe`）：Windhawk Tool Mod，运行在 Windhawk 托管的隔离进程 `windhawk.exe -tool-mod` 中，承载 `librime` 引擎与 Named Pipe 服务端。
 
 ```mermaid
 flowchart LR
@@ -99,13 +99,18 @@ ms-pinyin-rime/
 ### 2. Named Pipe 跨进程权限与协议
 - **权限（Security Descriptor）**：`ctfmon.exe` 通常运行在当前用户会话的 High IL / UIAccess，而 Tool Mod 运行在普通会话。服务端创建 Pipe 时显式配置 `SECURITY_ATTRIBUTES`，允许当前登录用户及 Authenticated Users 读写，防止 `ERROR_ACCESS_DENIED`。
 - **通信格式**：定长二进制请求帧 + 4 字节小端长度头响应帧（UTF-8 字符串零转义开销，32/64 位 ABI 完全一致；单次 RTT `< 0.2ms`，客户端单次调用超时阈值 `150ms`，超时自动熔断降级并后台重连）。
-- **指令集**：
-  - `Key`：发送 `{ keysym, mask, vk }` → 返回 `{ flags, pageNo, pageSize, highlighted, caretPos, commit, preedit, candidates[] }`
-  - `Select`：鼠标点选当前页第 `index` 项候选词
-  - `Clear`：焦点离开 / 组合终止时清空 Rime 预编辑状态
-  - `SyncState` / `SetOption`：将微软拼音当前的标点（`ascii_punct`）、简繁（`traditionalization`）、全半角（`full_shape`）及每页候选数实时同步给 Rime
-  - `Deploy`：重新部署词库与配置（唯一面向用户的配置操作，在 Windhawk Settings 触发）
+- **指令集**（已全部实现）：
   - `Ping`：健康检查
+  - `Key`：发送 `{ keysym, mask, vk }` → 返回 `{ flags, pageNo, pageSize, highlighted, caretPos, commit, preedit, candidates[] }`
+  - `Select`：鼠标点选候选词（全局索引）
+  - `Highlight`：同步原生候选窗高亮项
+  - `LoadMore`：滚动/翻页时按需增量拉取更多候选词
+  - `Clear`：焦点离开 / 组合终止 / 进入密码框时清空 Rime 预编辑状态
+  - `SetPageSize`：同步每页候选词数到 Rime 编译后方案
+  - `SyncOptions`：位掩码同步 `traditionalization`、`ascii_punct`、`full_shape`
+  - `ChangePage`：直接调用 `librime` `change_page(session_id, backward)` 翻页（不依赖 Rime 按键绑定）
+  - `SelectChar`：在后端直接基于 `get_context` / `get_input` / `get_caret_pos` / `set_input` 实现以词定字（不依赖 `select_character.lua` 或按键绑定）
+  - `Deploy`：重新部署词库与配置
 
 ### 3. 微软拼音外壳接管规则（`ctfmon.exe` 侧）
 - **Bypass 放行条件**（满足任一即放行给原生微软拼音）：
@@ -120,18 +125,22 @@ ms-pinyin-rime/
   4. `candidates` 非空 → `CreateCandidateList` 构造列表并 `SubmitCandidateList`，同步高亮项；
   5. `candidates` 为空 → `CandidateClient::Hide(0)`。
 
-### 4. 原生微软拼音状态与设置复用（零重复设置入口）
-**设计原则**：除了「重载/重新部署词库」外，不在 Windhawk Mod 中提供额外或重复的输入法设置入口，也不手猜注册表枚举值；所有输入状态与按键偏好全部直接从 `ctfmon.exe`（`InputService.dll`）内部接口实时读取并同步给 Rime，用户照常在 Windows 原生微软拼音设置中修改即可生效：
+### 4. 原生微软拼音状态与设置复用（已全部实现，零重复设置入口）
+**设计原则**：
+- 除了「重载/重新部署词库」外，不在 Windhawk Mod 中提供额外或重复的输入法设置入口，也不手猜注册表枚举值；所有输入状态与按键偏好全部直接从 `ctfmon.exe`（`InputService.dll`）内部接口实时读取并同步给 Rime。
+- **尽可能兼容原始 `rime-ice` / 用户自有 Rime 配置**：翻页与以词定字直接通过 IPC 行为接口驱动（`ChangePage` / `SelectChar`），不向用户配置注入额外按键映射。
 
-| 状态 / 设置 | `InputService.dll` 内部来源 | 与 Rime 的同步方式 |
-| --- | --- | --- |
-| **中英文模式** | `ProcessorContext::IsEnglishMode` / `GetConversionMode`<br>`InputMethodHostTSF3::SetConversionMode` / `InputMethodBase::ToggleConversionMode` | 放行系统所有中英切换键，英文模式下前端直接 Bypass，与任务栏「中/英」图标 100% 对齐 |
-| **中英标点** | `ProcessorContext::IsChinesePunctuation` | 状态变化时通过 `SyncState` 同步 Rime 的 `ascii_punct` 开关 |
-| **全角 / 半角** | `ProcessorContext::IsFullShape` | 状态变化时同步 Rime 的 `full_shape` 开关 |
-| **简繁体状态** | `CImeConfigMgr::GetImeSetting` / `SetImeSetting`<br>`ProcessorContext::RefreshImeSettings` | 捕获简繁状态与快捷键切换，同步 Rime 的 `traditionalization` 开关（搭配 `opencc/s2t.json`） |
-| **每页候选词数** | `CImeConfigMgr::GetCWCandidateCountSetting` | 同步给 Rime 候选页大小，使原生候选窗每页条目数完全跟随系统设置 |
-| **翻页按键** | `CImeConfigMgr::GetCWCandidateSwitchKeySetting`<br>`CompositionEditorPinyin::IsCandidatePagingGraphKey` | 组字状态下按微软拼音启用的翻页键（`-`/`=`、`,`/`.`、`[`/`]`）直接映射为 `Page_Up` / `Page_Down` 发给 Rime |
-| **密码框 / 安全模式** | `ProcessorContext::IsPasswordInput` / `IsSecureMode` | 自动 Bypass 放行给原生输入流程 |
+| 状态 / 设置 | `InputService.dll` 内部来源（已验证） | 与 Rime 的同步方式 | 状态 |
+| --- | --- | --- | --- |
+| **修饰键状态** | `ICoreTextInputMethodContext::GetKeyState`（`vtbl[17]`，`+0x88`） | 替代在 `ctfmon.exe` 中失效的 Win32 `GetKeyState()`，正确放行 `Ctrl+.` 等组合键 | ✅ |
+| **中英文模式** | `ProcessorContext::IsEnglishMode`（`vtbl[15]`，`+0x78`）<br>`SetConversionMode` bit 0 (`0x01`) / `ToggleInputMode` / `SetFocus` | 放行系统所有中英切换键，英文模式下前端直接 Bypass，与任务栏「中/英」图标 100% 对齐 | ✅ |
+| **中英标点** | `ProcessorContext::IsChinesePunctuation`（`vtbl[17]`，`+0x88`）<br>`SetConversionMode` bit 7 (`0x80`) | 状态变化时通过 `SyncOptions` 同步 Rime 的 `ascii_punct` 开关 | ✅ |
+| **全角 / 半角** | `ProcessorContext::IsFullShape`（`vtbl[16]`，`+0x80`）<br>`SetConversionMode` bit 3 (`0x08`) | 非组字态放行 `Shift+Space`，状态变化时通过 `SyncOptions` 同步 Rime 的 `full_shape` 开关 | ✅ |
+| **简繁体状态** | `ImeSettingHelper::GetImeOutputCharset` / `SetImeOutputCharset`<br>`CImeConfigMgr::OnUpdate` / `ProcessorContext::RefreshImeSettings` | 捕获简繁状态与快捷键切换，通过 `SyncOptions` 同步 Rime 的 `traditionalization` 开关 | ✅ |
+| **每页候选词数** | `ImeSettingHelper::GetCWCandidateCountSetting` | 通过 `SetPageSize` 同步给 Rime 候选页大小 | ✅ |
+| **翻页按键** | `ImeSettingHelper::GetCWCandidateSwitchKeySetting`（nibble `0x0F00`/`0x00F0`/`0x000F` 为 `0` 启用） | 前端按原生设置裁决后直接发 `ReqOp::ChangePage`，不依赖 Rime 键绑定（优先级高于以词定字） | ✅ |
+| **以词定字按键** | `ImeSettingHelper::GetImeSetting(0x15, ...)`（`0`=关、`1`=`-`/`=`、`2`=`[`/`]`） | 前端按原生设置裁决后直接发 `ReqOp::SelectChar`，不依赖 `select_character.lua` 或键绑定 | ✅ |
+| **密码框 / 安全模式** | `ProcessorContext::IsPasswordInput`（`vtbl[12]`，`+0x60`）<br>`ProcessorContext::IsSecureMode`（`vtbl[21]`，`+0xa8`） | 命中时立即取消组合、清空 Rime 并 Bypass 放行给原生输入流程 | ✅ |
 
 ### 5. `rime-ice` 精简裁剪原则
 - **保留核心**：`cn_dicts/`（8105/base/ext/others，按需开关 `tencent`）、`en_dicts/` + `melt_eng`、`speller/algebra`（超级简拼、v/u 容错、自动纠错）、`opencc/emoji`、`custom_phrase.txt`。
@@ -142,23 +151,23 @@ ms-pinyin-rime/
 
 ## 四、分阶段实施路线
 
-### 阶段 1：准备绿色单目录 `rime-runtime/`
-1. 从官方 `rime/librime` Release 获取预编译 Windows x64 `rime.dll`（及必要依赖），放入 `rime-runtime/bin/`。
-2. 从 `iDvel/rime-ice` 裁剪最小可用词库与方案（无前端皮肤、关闭 Shift 切中英），放入 `rime-runtime/data/`。
-3. 确认 `rime.dll` 在单目录内可独立加载并完成雾凇词库部署（生成 `data/build/`）。
+### 阶段 1：准备绿色单目录 `rime-runtime/` ✅
+1. 从官方 `rime/librime` Release 获取预编译 Windows x64/x86 `rime.dll`（及必要依赖），放入 `rime-runtime/bin/`。
+2. 从 `iDvel/rime-ice` 部署完整雾凇词库与 Lua/OpenCC 资源到 `rime-runtime/data/`。
+3. 确认 `rime.dll` 在单目录内可独立加载并完成部署（生成 `data/build/`）。
 
-### 阶段 2：双 Mod MVP（全链路打通）
-1. 实现 `ms-pinyin-rime-bridge.wh.cpp`（Tool Mod）：内联精简 `rime_api.h` 声明，动态加载 `rime.dll` 并启动 Named Pipe 服务端（带完整权限描述符）。
-2. 实现 `ms-pinyin-rime.wh.cpp`（前端 Mod）：接入已验证的按键截停（`VK` → X11 Keysym + 修饰键映射 + KeyDown/KeyUp 配对吞吐）、预编辑/上屏同步、原生候选窗渲染与超时 Fail-Open 降级。
-3. 在记事本、VS Code、浏览器、终端中实测连续打字、选词、翻页、退格、`Esc` 取消与密码框保护。
+### 阶段 2：双 Mod MVP 全链路打通 ✅
+1. 实现 `mods/ms-pinyin-rime-bridge.wh.cpp`（Tool Mod）：内联精简 `rime_api.h` 声明，动态加载 `rime.dll` 并启动 Named Pipe 服务端。
+2. 实现 `mods/ms-pinyin-rime.wh.cpp`（前端 Mod）：按键截停（CoreText `GetKeyState` 修饰键判断）、TSF3 预编辑/光标/上屏同步、原生候选窗渲染与超时 Fail-Open 降级。
 
-### 阶段 3：状态同步与日常体验打磨（与可选单 Mod 拼装）
-1. **接入微软拼音原生状态同步**（去除前端重复开关，除重载词库外不保留额外设置入口）：
-   - 通过 `ProcessorContext` 实时同步中英文模式、中英标点（`ascii_punct`）、全半角（`full_shape`）与密码框保护；
-   - 通过 `CImeConfigMgr` 同步每页候选词数、翻页按键配置与简繁体状态（补齐 `opencc/s2t.json` 同步 `traditionalization`）。
-2. 按需启用精选 Lua 过滤器（`reduce_english_filter` / `long_word_filter` / `pin_cand_filter`）与 OpenCC Emoji。
-3. 精简 Windhawk Settings：仅保留「重载/重新部署词库」（及 `rimeDir` 路径），移除其余多余设置项。
-4. （可选）待双 Mod 完全稳定后，按需提供一个拼装脚本或合并版单文件 Mod，方便一键安装分发。
+### 阶段 3：原生状态同步与无侵入兼容 ✅
+1. 全部核心原生状态已同步完成：中英文模式、中英标点（`ascii_punct`）、全半角（`full_shape`）、简繁体（`traditionalization`）、候选词数（`page_size`）、密码框/安全模式保护。
+2. 翻页与以词定字改为后端直接行为接口（`ChangePage` / `SelectChar`），前端按微软拼音原生设置裁决转发，彻底消除与用户 Rime 配置的按键冲突。
+
+### 阶段 4：配置精简与重载体验打磨（进行中）
+1. 精简 `rime-runtime/data/` 补丁：移除非必要覆盖项（如 `rime_ice.custom.yaml` 中的自定义 `pin_cand_filter`），尽量保持与上游/用户自有 Rime 配置一致。
+2. 改善 Rime 配置重载与重新部署 UX：评估增量部署与文件监听/一键触发方案。
+3. 视需要补充单文件合并分发脚本。
 
 ---
 

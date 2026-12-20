@@ -20,7 +20,7 @@
 ## 使用方法
 1. 在 Windhawk 中新建 Mod，粘贴本文件并编译启用。
 2. 在 Mod **Settings** 中确认 `rimeDir` 指向你的 `rime-runtime` 目录路径。
-3. 修改配置或词库后，可在 Settings 中递增 `deployTrigger`（或直接禁用再启用本 Mod）触发重新部署。
+3. 本 Mod 启用时会自动对 Rime 配置执行轻量增量检查；修改配置或词库后，直接禁用再启用本 Mod 即可生效（若部署出错会弹出系统通知提示）。
 */
 // ==/WindhawkModReadme==
 
@@ -32,9 +32,6 @@
 - schemaId: rime_ice
   $name: 默认输入方案 ID
   $description: 例如 rime_ice（雾凇全拼）
-- deployTrigger: 0
-  $name: 重新部署触发计数
-  $description: 修改为任意不同的整数并保存设置，即可立即触发词库重新部署
 - logVerbose: false
   $name: 记录详细按键与候选日志
   $description: 调试用，日常使用建议关闭
@@ -414,7 +411,6 @@ std::wstring TrimTrailingSlashes(std::wstring path) {
 struct BridgeSettings {
     std::wstring rimeDir;
     std::string schemaId;
-    int deployTrigger = 0;
     bool logVerbose = false;
 };
 
@@ -422,6 +418,7 @@ SRWLOCK g_rimeLock = SRWLOCK_INIT;
 BridgeSettings g_settings;
 std::atomic<bool> g_logVerbose{false};
 std::atomic<bool> g_stopRequested{false};
+std::atomic<bool> g_deployFailed{false};
 HANDLE g_stopEvent = nullptr;
 HANDLE g_serverThread = nullptr;
 
@@ -576,6 +573,53 @@ bool RecreateSessionLocked(const BridgeSettings& cfg) {
     return true;
 }
 
+struct ToastPayload {
+    std::wstring title;
+    std::wstring body;
+};
+
+DWORD WINAPI ErrorToastThreadProc(LPVOID param) {
+    ToastPayload* payload = reinterpret_cast<ToastPayload*>(param);
+    if (!payload) {
+        return 0;
+    }
+
+    HWND hwnd = CreateWindowExW(
+        0, L"STATIC", L"ms-pinyin-rime-toast", 0,
+        0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (hwnd) {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd;
+        nid.uID = 0x5249;
+        nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+        nid.hIcon = LoadIconW(nullptr, IDI_ERROR);
+        wcsncpy_s(nid.szTip, L"ms-pinyin-rime", _TRUNCATE);
+        wcsncpy_s(nid.szInfoTitle, payload->title.c_str(), _TRUNCATE);
+        wcsncpy_s(nid.szInfo, payload->body.c_str(), _TRUNCATE);
+        nid.dwInfoFlags = NIIF_ERROR;
+
+        if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+            Sleep(6000);
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        DestroyWindow(hwnd);
+    }
+
+    delete payload;
+    return 0;
+}
+
+void ShowErrorToast(const std::wstring& title, const std::wstring& body) {
+    auto* payload = new ToastPayload{title, body};
+    HANDLE hThread = CreateThread(nullptr, 0, ErrorToastThreadProc, payload, 0, nullptr);
+    if (hThread) {
+        CloseHandle(hThread);
+    } else {
+        delete payload;
+    }
+}
+
 void RimeNotificationCallback(void* /*context_object*/,
                               RimeSessionId sessionId,
                               const char* messageType,
@@ -584,6 +628,11 @@ void RimeNotificationCallback(void* /*context_object*/,
            static_cast<unsigned long long>(sessionId),
            Utf8ToWide(messageType).c_str(),
            Utf8ToWide(messageValue).c_str());
+    if (messageType && messageValue &&
+        strcmp(messageType, "deploy") == 0 &&
+        strcmp(messageValue, "failure") == 0) {
+        g_deployFailed.store(true, std::memory_order_release);
+    }
 }
 
 BridgeSettings ReadBridgeSettings() {
@@ -604,7 +653,6 @@ BridgeSettings ReadBridgeSettings() {
     }
     Wh_FreeStringSetting(rawSchema);
 
-    s.deployTrigger = Wh_GetIntSetting(L"deployTrigger");
     s.logVerbose = Wh_GetIntSetting(L"logVerbose") != 0;
     return s;
 }
@@ -632,19 +680,27 @@ bool InitRimeEngineLocked(const BridgeSettings& cfg, bool fullDeploy) {
         SetDllDirectoryW(binDir.c_str());
         g_hRimeDll = LoadLibraryW(dllPath.c_str());
         if (!g_hRimeDll) {
+            DWORD err = GetLastError();
             Wh_Log(L"[Rime] LoadLibraryW failed (%s): '%s' err=%lu",
-                   kArchDir, dllPath.c_str(), GetLastError());
+                   kArchDir, dllPath.c_str(), err);
+            ShowErrorToast(L"ms-pinyin-rime 启动失败",
+                           L"无法加载 rime.dll (err=" + std::to_wstring(err) + L")，请检查 rimeDir 配置。");
             return false;
         }
         using RimeGetApi_t = RimeApi* (*)();
         auto getApi = reinterpret_cast<RimeGetApi_t>(GetProcAddress(g_hRimeDll, "rime_get_api"));
         if (!getApi) {
-            Wh_Log(L"[Rime] GetProcAddress(rime_get_api) failed err=%lu", GetLastError());
+            DWORD err = GetLastError();
+            Wh_Log(L"[Rime] GetProcAddress(rime_get_api) failed err=%lu", err);
+            ShowErrorToast(L"ms-pinyin-rime 启动失败",
+                           L"rime.dll 缺少 rime_get_api 导出，请检查运行时版本。");
             return false;
         }
         g_rimeApi = getApi();
         if (!g_rimeApi) {
             Wh_Log(L"[Rime] rime_get_api() returned null");
+            ShowErrorToast(L"ms-pinyin-rime 启动失败",
+                           L"rime_get_api() 返回空指针，请检查 rime.dll。");
             return false;
         }
         Wh_Log(L"[Rime] Loaded (%s) '%s' version=%s",
@@ -682,13 +738,19 @@ bool InitRimeEngineLocked(const BridgeSettings& cfg, bool fullDeploy) {
     }
 
     g_rimeApi->initialize(&traits);
-    if (fullDeploy && g_rimeApi->start_maintenance) {
-        Wh_Log(L"[Rime] Starting full maintenance/deploy...");
-        g_rimeApi->start_maintenance(1);
+    if (g_rimeApi->start_maintenance) {
+        g_deployFailed.store(false, std::memory_order_release);
+        Wh_Log(L"[Rime] Starting %s maintenance/deploy...", fullDeploy ? L"full" : L"incremental");
+        g_rimeApi->start_maintenance(fullDeploy ? 1 : 0);
         if (g_rimeApi->join_maintenance_thread) {
             g_rimeApi->join_maintenance_thread();
         }
-        Wh_Log(L"[Rime] Maintenance/deploy finished.");
+        bool failed = g_deployFailed.load(std::memory_order_acquire);
+        Wh_Log(L"[Rime] Maintenance/deploy finished (failed=%d).", failed ? 1 : 0);
+        if (failed) {
+            ShowErrorToast(L"Rime 配置部署失败",
+                           L"请检查 YAML 配置语法或查看日志：" + logDir);
+        }
     }
 
     if (g_desiredPageSize >= 1 && g_desiredPageSize <= 10) {
@@ -698,6 +760,8 @@ bool InitRimeEngineLocked(const BridgeSettings& cfg, bool fullDeploy) {
     }
 
     if (!RecreateSessionLocked(cfg)) {
+        ShowErrorToast(L"ms-pinyin-rime 启动失败",
+                       L"无法创建 Rime 会话，请查看日志：" + logDir);
         return false;
     }
 
@@ -1319,13 +1383,11 @@ void WhTool_ModSettingsChanged() {
     AcquireSRWLockExclusive(&g_rimeLock);
     bool dirChanged = (next.rimeDir != g_settings.rimeDir);
     bool schemaChanged = (next.schemaId != g_settings.schemaId);
-    bool deployRequested = (next.deployTrigger != g_settings.deployTrigger);
     g_settings = next;
 
-    if (dirChanged || deployRequested) {
-        Wh_Log(L"[Bridge] Settings changed (dirChanged=%d deploy=%d), reinitializing Rime",
-               dirChanged ? 1 : 0, deployRequested ? 1 : 0);
-        InitRimeEngineLocked(g_settings, deployRequested);
+    if (dirChanged) {
+        Wh_Log(L"[Bridge] rimeDir changed, reinitializing Rime");
+        InitRimeEngineLocked(g_settings, false);
     } else if (schemaChanged && g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed)) {
         g_appliedPageSize = 0;
         if (g_desiredPageSize >= 1 && g_desiredPageSize <= 10 &&

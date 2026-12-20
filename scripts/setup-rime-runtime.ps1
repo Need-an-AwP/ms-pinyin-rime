@@ -158,6 +158,8 @@ try {
             "rime_ice.dict.yaml",
             "melt_eng.dict.yaml",
             "melt_eng.schema.yaml",
+            "radical_pinyin.dict.yaml",
+            "radical_pinyin.schema.yaml",
             "custom_phrase.txt",
             "symbols_v.yaml"
         )
