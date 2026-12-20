@@ -578,29 +578,108 @@ struct ToastPayload {
     std::wstring body;
 };
 
+uint64_t GetFileSizeU64(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        return 0;
+    }
+    ULARGE_INTEGER sz{};
+    sz.LowPart = fad.nFileSizeLow;
+    sz.HighPart = fad.nFileSizeHigh;
+    return sz.QuadPart;
+}
+
+std::wstring ReadFirstErrorLineFromOffset(const std::wstring& path, uint64_t offset) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+    LARGE_INTEGER li{};
+    li.QuadPart = static_cast<LONGLONG>(offset);
+    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
+        CloseHandle(h);
+        return {};
+    }
+    char buf[512] = {};
+    DWORD read = 0;
+    BOOL ok = ReadFile(h, buf, sizeof(buf) - 1, &read, nullptr);
+    CloseHandle(h);
+    if (!ok || read == 0) {
+        return {};
+    }
+    std::string text(buf, read);
+    size_t nl = text.find_first_of("\r\n");
+    if (nl != std::string::npos) {
+        text.resize(nl);
+    }
+    // Strip leading "[timestamp] [app] [error] [file:line] " prefix if present to keep toast concise
+    size_t errTag = text.find("[error] ");
+    if (errTag != std::string::npos) {
+        size_t afterFile = text.find("] ", errTag + 8);
+        if (afterFile != std::string::npos && afterFile + 2 < text.size()) {
+            text = text.substr(afterFile + 2);
+        }
+    }
+    std::wstring w = Utf8ToWide(text.c_str());
+    if (w.size() > 180) {
+        w.resize(177);
+        w += L"...";
+    }
+    return w;
+}
+
 DWORD WINAPI ErrorToastThreadProc(LPVOID param) {
     ToastPayload* payload = reinterpret_cast<ToastPayload*>(param);
     if (!payload) {
         return 0;
     }
 
+    // Must use a real top-level hidden window (not HWND_MESSAGE) with a message pump for
+    // Shell_NotifyIconW to render as a native Windows 11 toast notification.
     HWND hwnd = CreateWindowExW(
-        0, L"STATIC", L"ms-pinyin-rime-toast", 0,
-        0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+        0, L"STATIC", L"ms-pinyin-rime-toast", WS_OVERLAPPED,
+        0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (hwnd) {
         NOTIFYICONDATAW nid{};
         nid.cbSize = sizeof(nid);
         nid.hWnd = hwnd;
         nid.uID = 0x5249;
-        nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+        nid.uFlags = NIF_ICON | NIF_TIP;
         nid.hIcon = LoadIconW(nullptr, IDI_ERROR);
         wcsncpy_s(nid.szTip, L"ms-pinyin-rime", _TRUNCATE);
-        wcsncpy_s(nid.szInfoTitle, payload->title.c_str(), _TRUNCATE);
-        wcsncpy_s(nid.szInfo, payload->body.c_str(), _TRUNCATE);
-        nid.dwInfoFlags = NIIF_ERROR;
 
-        if (Shell_NotifyIconW(NIM_ADD, &nid)) {
-            Sleep(6000);
+        BOOL added = Shell_NotifyIconW(NIM_ADD, &nid);
+        BOOL modified = FALSE;
+        if (added) {
+            nid.uVersion = NOTIFYICON_VERSION_4;
+            Shell_NotifyIconW(NIM_SETVERSION, &nid);
+
+            nid.uFlags = NIF_INFO;
+            wcsncpy_s(nid.szInfoTitle, payload->title.c_str(), _TRUNCATE);
+            wcsncpy_s(nid.szInfo, payload->body.c_str(), _TRUNCATE);
+            nid.dwInfoFlags = NIIF_ERROR;
+            modified = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+        Wh_Log(L"[Toast] add=%d modify=%d err=%lu title='%s'",
+               added ? 1 : 0, modified ? 1 : 0, GetLastError(), payload->title.c_str());
+
+        if (added) {
+            ULONGLONG deadline = GetTickCount64() + 6000;
+            while (GetTickCount64() < deadline) {
+                ULONGLONG now = GetTickCount64();
+                DWORD waitMs = (now < deadline) ? static_cast<DWORD>(deadline - now) : 0;
+                if (waitMs == 0) {
+                    break;
+                }
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, waitMs, QS_ALLINPUT);
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
             Shell_NotifyIconW(NIM_DELETE, &nid);
         }
         DestroyWindow(hwnd);
@@ -719,6 +798,8 @@ bool InitRimeEngineLocked(const BridgeSettings& cfg, bool fullDeploy) {
 
     g_dataDirUtf8 = WideToUtf8(dataDir);
     g_logDirUtf8 = WideToUtf8(logDir);
+    std::wstring errorLogPath = logDir + L"\\rime.ms-pinyin-rime.ERROR";
+    uint64_t errLogBefore = g_setupCalled ? GetFileSizeU64(errorLogPath) : 0;
 
     RIME_STRUCT(RimeTraits, traits);
     traits.shared_data_dir = g_dataDirUtf8.c_str();
@@ -745,12 +826,8 @@ bool InitRimeEngineLocked(const BridgeSettings& cfg, bool fullDeploy) {
         if (g_rimeApi->join_maintenance_thread) {
             g_rimeApi->join_maintenance_thread();
         }
-        bool failed = g_deployFailed.load(std::memory_order_acquire);
-        Wh_Log(L"[Rime] Maintenance/deploy finished (failed=%d).", failed ? 1 : 0);
-        if (failed) {
-            ShowErrorToast(L"Rime 配置部署失败",
-                           L"请检查 YAML 配置语法或查看日志：" + logDir);
-        }
+        Wh_Log(L"[Rime] Maintenance/deploy finished (deployFailed=%d).",
+               g_deployFailed.load(std::memory_order_acquire) ? 1 : 0);
     }
 
     if (g_desiredPageSize >= 1 && g_desiredPageSize <= 10) {
@@ -763,6 +840,21 @@ bool InitRimeEngineLocked(const BridgeSettings& cfg, bool fullDeploy) {
         ShowErrorToast(L"ms-pinyin-rime 启动失败",
                        L"无法创建 Rime 会话，请查看日志：" + logDir);
         return false;
+    }
+
+    uint64_t errLogAfter = GetFileSizeU64(errorLogPath);
+    bool hadErrorLog = (errLogAfter > errLogBefore);
+    if (g_deployFailed.load(std::memory_order_acquire) || hadErrorLog) {
+        std::wstring summary = hadErrorLog ? ReadFirstErrorLineFromOffset(errorLogPath, errLogBefore) : L"";
+        if (summary.empty()) {
+            summary = L"请检查 YAML 配置或查看日志：" + errorLogPath;
+        }
+        Wh_Log(L"[Rime] Detected init/deploy error (deployFailed=%d errBytes=%llu->%llu): %s",
+               g_deployFailed.load(std::memory_order_acquire) ? 1 : 0,
+               static_cast<unsigned long long>(errLogBefore),
+               static_cast<unsigned long long>(errLogAfter),
+               summary.c_str());
+        ShowErrorToast(L"Rime 配置加载出错", summary);
     }
 
     g_rimeReady.store(true, std::memory_order_release);
