@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     自动拉取 librime 预编译二进制与裁剪版 rime-ice 雾凇词库到 rime-runtime/，并执行离线部署。
 

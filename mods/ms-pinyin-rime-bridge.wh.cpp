@@ -5,7 +5,7 @@
 // @version         0.1.0
 // @author          You
 // @include         windhawk.exe
-// @compilerOptions -lshell32 -ladvapi32
+// @compilerOptions -luser32 -lshell32 -ladvapi32 -lole32 -lwindowscodecs -lruntimeobject -lwindowsapp -luuid
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -13,25 +13,31 @@
 # 微软拼音 Rime 桥接后端 (`ms-pinyin-rime-bridge`)
 
 本 Mod 采用 Windhawk **Tool Mod** 模式，运行在独立的 `windhawk.exe -tool-mod` 隔离进程中：
-- 从单个绿色运行时目录（默认 `C:\Users\17904\Desktop\ms-pinyin-rime\rime-runtime`）动态加载 `bin\rime.dll`，并将 `shared_data_dir` 与 `user_data_dir` 统一指向 `data\`，不污染 `Program Files` 与 `%APPDATA%`。
-- 创建本机 Named Pipe `\\.\pipe\ms-pinyin-rime`，响应前端 Mod `ms-pinyin-rime` 的按键、选词、清空与重新部署请求。
-- 即使 Rime 引擎崩溃、脚本异常或重新部署词库耗时较长，也完全不会影响 `ctfmon.exe` 系统输入服务进程。
+- 引擎 `rime.dll` 与日志统一存放在 Windhawk 分配的 Mod 专属目录（`Wh_GetModStoragePath()`），卸载 Mod 时自动清理，不污染 `Program Files` 与 `%APPDATA%`。
+- 首次启用时自动从官方源下载并部署预编译 `librime`（`github.com/rime/librime`）、完整雾凇词库（`github.com/iDvel/rime-ice`）与 OpenCC 繁简字典（`github.com/BYVoid/OpenCC`），无需手动安装 Git 或运行脚本。
+- 创建本机 Named Pipe `\\.\pipe\ms-pinyin-rime`，响应前端 Mod `ms-pinyin-rime` 的按键、选词、翻页、以词定字与状态同步请求。
 
 ## 使用方法
-1. 在 Windhawk 中新建 Mod，粘贴本文件并编译启用。
-2. 在 Mod **Settings** 中确认 `rimeDir` 指向你的 `rime-runtime` 目录路径。
-3. 本 Mod 启用时会自动对 Rime 配置执行轻量增量检查；修改配置或词库后，直接禁用再启用本 Mod 即可生效（若部署出错会弹出系统通知提示）。
+1. 启用本 Mod 后等待首次自动下载与部署完成（会有系统通知提示，期间键盘自动走原生微软拼音）。
+2. 若已有自己的 Rime 配置目录（如 `%APPDATA%\Rime` 或自建 `rime-ice` 目录），可在 **Settings** 中填写 `userDataDir` 直接复用。
+3. 修改配置或词库后，直接禁用再启用本 Mod 即可触发增量检查生效（出错会弹出系统通知提示）。
 */
 // ==/WindhawkModReadme==
 
 // ==WindhawkModSettings==
 /*
-- rimeDir: C:\Users\17904\Desktop\ms-pinyin-rime\rime-runtime
-  $name: Rime 绿色运行时目录
-  $description: 包含 bin\rime.dll、data\、logs\ 的单目录路径
+- userDataDir: ""
+  $name: Rime 用户数据目录 (留空使用内置雾凇词库)
+  $description: 留空自动使用 Mod 专属目录中的默认雾凇词库；老用户可直接填 %APPDATA%\Rime 或自己的 rime-ice 目录
+- sharedDataDir: ""
+  $name: Rime 共享数据目录 (可选，留空同用户数据目录)
+  $description: 仅在使用小狼毫等 shared/user 分离目录时填写，单目录 rime-ice 保持留空即可
 - schemaId: rime_ice
   $name: 默认输入方案 ID
   $description: 例如 rime_ice（雾凇全拼）
+- autoUpdateRimeIce: false
+  $name: 启动时检查雾凇词库更新
+  $description: 仅使用默认内置词库时生效；后台按 commit 哈希校验并增量更新，保留用户词频与 custom_phrase.txt（仅记录日志，不弹窗）
 - logVerbose: false
   $name: 记录详细按键与候选日志
   $description: 调试用，日常使用建议关闭
@@ -41,8 +47,15 @@
 #include <windhawk_utils.h>
 
 #include <windows.h>
+#include <objbase.h>
 #include <sddl.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <wincodec.h>
+
+#include <winrt/base.h>
+#include <winrt/Windows.Data.Xml.Dom.h>
+#include <winrt/Windows.UI.Notifications.h>
 
 #include <atomic>
 #include <cstdint>
@@ -409,8 +422,12 @@ std::wstring TrimTrailingSlashes(std::wstring path) {
 // =============================================================================
 
 struct BridgeSettings {
-    std::wstring rimeDir;
+    std::wstring storageDir;
+    std::wstring userDataDir;
+    std::wstring sharedDataDir;
+    bool useDefaultDataDir = true;
     std::string schemaId;
+    bool autoUpdateRimeIce = false;
     bool logVerbose = false;
 };
 
@@ -421,6 +438,7 @@ std::atomic<bool> g_stopRequested{false};
 std::atomic<bool> g_deployFailed{false};
 HANDLE g_stopEvent = nullptr;
 HANDLE g_serverThread = nullptr;
+HANDLE g_updateThread = nullptr;
 
 HMODULE g_hRimeDll = nullptr;
 RimeApi* g_rimeApi = nullptr;
@@ -436,15 +454,16 @@ constexpr int kMaxCandFetchLimit = 300;
 int g_candFetchLimit = kDefaultCandFetchLimit;
 std::string g_lastPreeditUtf8;
 
-std::string g_dataDirUtf8;
+std::string g_sharedDataDirUtf8;
+std::string g_userDataDirUtf8;
 std::string g_logDirUtf8;
 
 bool PatchBuiltSchemaPageSize(const BridgeSettings& cfg, int pageSize) {
-    if (pageSize < 1 || pageSize > 10 || cfg.schemaId.empty()) {
+    if (pageSize < 1 || pageSize > 10 || cfg.schemaId.empty() || cfg.userDataDir.empty()) {
         return false;
     }
     std::wstring schemaPath =
-        cfg.rimeDir + L"\\data\\build\\" + Utf8ToWide(cfg.schemaId.c_str()) + L".schema.yaml";
+        cfg.userDataDir + L"\\build\\" + Utf8ToWide(cfg.schemaId.c_str()) + L".schema.yaml";
 
     HANDLE hRead = CreateFileW(schemaPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -576,6 +595,7 @@ bool RecreateSessionLocked(const BridgeSettings& cfg) {
 struct ToastPayload {
     std::wstring title;
     std::wstring body;
+    bool isError = true;
 };
 
 uint64_t GetFileSizeU64(const std::wstring& path) {
@@ -630,73 +650,620 @@ std::wstring ReadFirstErrorLineFromOffset(const std::wstring& path, uint64_t off
     return w;
 }
 
-DWORD WINAPI ErrorToastThreadProc(LPVOID param) {
+constexpr wchar_t kToastAumid[] = L"Windhawk.MsPinyinRime";
+constexpr wchar_t kToastDisplayName[] = L"ms-pinyin-rime";
+constexpr wchar_t kAumidParentKey[] = L"Software\\Classes\\AppUserModelId";
+
+SRWLOCK g_toastLock = SRWLOCK_INIT;
+bool g_toastAumidRegistered = false;
+bool g_createdAumidParent = false;
+
+std::wstring XmlEscape(const std::wstring& text) {
+    std::wstring out;
+    out.reserve(text.size());
+    for (wchar_t ch : text) {
+        switch (ch) {
+            case L'&': out += L"&amp;"; break;
+            case L'<': out += L"&lt;"; break;
+            case L'>': out += L"&gt;"; break;
+            case L'"': out += L"&quot;"; break;
+            case L'\'': out += L"&apos;"; break;
+            default: out.push_back(ch); break;
+        }
+    }
+    return out;
+}
+
+// Saves the host executable's (windhawk.exe) icon as a PNG in mod storage.
+// WpnUserService only displays image files for AppUserModelId\IconUri, not icons inside EXEs.
+bool WriteToastIconPng(std::wstring& path) {
+    WCHAR storage[MAX_PATH] = {};
+    WCHAR exePath[MAX_PATH] = {};
+    DWORD exeLen = GetModuleFileNameW(nullptr, exePath, ARRAYSIZE(exePath));
+    if (!Wh_GetModStoragePath(storage, ARRAYSIZE(storage)) || exeLen == 0 ||
+        exeLen >= ARRAYSIZE(exePath)) {
+        return false;
+    }
+    int dirResult = SHCreateDirectoryExW(nullptr, storage, nullptr);
+    if (dirResult != ERROR_SUCCESS && dirResult != ERROR_ALREADY_EXISTS) {
+        return false;
+    }
+    path = std::wstring(storage) + L"\\toast-icon.png";
+
+    HICON icon = nullptr;
+    if (FAILED(SHDefExtractIconW(exePath, 0, 0, &icon, nullptr, 64)) || !icon) {
+        return false;
+    }
+
+    IWICImagingFactory* factory = nullptr;
+    IWICBitmap* bitmap = nullptr;
+    IWICStream* stream = nullptr;
+    IWICBitmapEncoder* encoder = nullptr;
+    IWICBitmapFrameEncode* frame = nullptr;
+
+    bool ok =
+        SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                   CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&factory))) &&
+        SUCCEEDED(factory->CreateBitmapFromHICON(icon, &bitmap)) &&
+        SUCCEEDED(factory->CreateStream(&stream)) &&
+        SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+        SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
+        SUCCEEDED(encoder->Initialize(stream, WICBitmapEncoderNoCache)) &&
+        SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) &&
+        SUCCEEDED(frame->Initialize(nullptr)) &&
+        SUCCEEDED(frame->WriteSource(bitmap, nullptr)) &&
+        SUCCEEDED(frame->Commit()) &&
+        SUCCEEDED(encoder->Commit());
+
+    if (frame) frame->Release();
+    if (encoder) encoder->Release();
+    if (stream) stream->Release();
+    if (bitmap) bitmap->Release();
+    if (factory) factory->Release();
+    DestroyIcon(icon);
+    return ok;
+}
+
+bool EnsureToastAumidRegisteredLocked() {
+    if (g_toastAumidRegistered) {
+        return true;
+    }
+
+    std::wstring iconPath;
+    if (!WriteToastIconPng(iconPath)) {
+        Wh_Log(L"[Toast] Failed to export Windhawk icon PNG; falling back to default icon");
+        iconPath.clear();
+    }
+
+    HKEY parent = nullptr;
+    DWORD parentDisposition = 0;
+    LSTATUS status = RegCreateKeyExW(
+        HKEY_CURRENT_USER, kAumidParentKey, 0, nullptr, REG_OPTION_NON_VOLATILE,
+        KEY_CREATE_SUB_KEY | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | DELETE,
+        nullptr, &parent, &parentDisposition);
+    if (status != ERROR_SUCCESS) {
+        Wh_Log(L"[Toast] Failed to open AUMID parent key (%ld)", status);
+        return false;
+    }
+    if (parentDisposition == REG_CREATED_NEW_KEY) {
+        g_createdAumidParent = true;
+    }
+
+    // Delete any stale entry first so REG_OPTION_VOLATILE takes effect cleanly.
+    RegDeleteTreeW(parent, kToastAumid);
+    HKEY key = nullptr;
+    DWORD disposition = 0;
+    status = RegCreateKeyExW(parent, kToastAumid, 0, nullptr,
+                             REG_OPTION_VOLATILE, KEY_SET_VALUE, nullptr, &key,
+                             &disposition);
+    if (status == ERROR_SUCCESS) {
+        const struct {
+            const wchar_t* name;
+            const wchar_t* value;
+        } values[] = {
+            {L"DisplayName", kToastDisplayName},
+            {L"IconUri", iconPath.c_str()},
+        };
+        for (const auto& entry : values) {
+            if (!*entry.value) {
+                continue;
+            }
+            status = RegSetValueExW(
+                key, entry.name, 0, REG_SZ,
+                reinterpret_cast<const BYTE*>(entry.value),
+                static_cast<DWORD>((wcslen(entry.value) + 1) * sizeof(wchar_t)));
+            if (status != ERROR_SUCCESS) {
+                break;
+            }
+        }
+        RegCloseKey(key);
+        if (status != ERROR_SUCCESS) {
+            RegDeleteTreeW(parent, kToastAumid);
+        }
+    }
+    RegCloseKey(parent);
+
+    if (status != ERROR_SUCCESS) {
+        Wh_Log(L"[Toast] AUMID registration failed (%ld)", status);
+        return false;
+    }
+    g_toastAumidRegistered = true;
+    Wh_Log(L"[Toast] Registered AUMID='%s' DisplayName='%s' IconUri='%s'",
+           kToastAumid, kToastDisplayName, iconPath.c_str());
+    return true;
+}
+
+void RemoveToastAumidRegistration() {
+    AcquireSRWLockExclusive(&g_toastLock);
+    HKEY parent = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kAumidParentKey, 0,
+                      DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE,
+                      &parent) == ERROR_SUCCESS) {
+        RegDeleteTreeW(parent, kToastAumid);
+        RegCloseKey(parent);
+    }
+    if (g_createdAumidParent) {
+        RegDeleteKeyW(HKEY_CURRENT_USER, kAumidParentKey);
+        g_createdAumidParent = false;
+    }
+    std::wstring notifSettingsKey =
+        std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\") +
+        kToastAumid;
+    RegDeleteTreeW(HKEY_CURRENT_USER, notifSettingsKey.c_str());
+    g_toastAumidRegistered = false;
+    ReleaseSRWLockExclusive(&g_toastLock);
+}
+
+DWORD WINAPI ToastThreadProc(LPVOID param) {
     ToastPayload* payload = reinterpret_cast<ToastPayload*>(param);
     if (!payload) {
         return 0;
     }
 
-    // Must use a real top-level hidden window (not HWND_MESSAGE) with a message pump for
-    // Shell_NotifyIconW to render as a native Windows 11 toast notification.
-    HWND hwnd = CreateWindowExW(
-        0, L"STATIC", L"ms-pinyin-rime-toast", WS_OVERLAPPED,
-        0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (hwnd) {
-        NOTIFYICONDATAW nid{};
-        nid.cbSize = sizeof(nid);
-        nid.hWnd = hwnd;
-        nid.uID = 0x5249;
-        nid.uFlags = NIF_ICON | NIF_TIP;
-        nid.hIcon = LoadIconW(nullptr, IDI_ERROR);
-        wcsncpy_s(nid.szTip, L"ms-pinyin-rime", _TRUNCATE);
+    AcquireSRWLockExclusive(&g_toastLock);
+    bool aptInited = false;
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        aptInited = true;
 
-        BOOL added = Shell_NotifyIconW(NIM_ADD, &nid);
-        BOOL modified = FALSE;
-        if (added) {
-            nid.uVersion = NOTIFYICON_VERSION_4;
-            Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        if (EnsureToastAumidRegisteredLocked()) {
+            std::wstring xml =
+                L"<toast><visual><binding template=\"ToastGeneric\"><text>" +
+                XmlEscape(payload->title) + L"</text><text>" +
+                XmlEscape(payload->body) + L"</text></binding></visual></toast>";
 
-            nid.uFlags = NIF_INFO;
-            wcsncpy_s(nid.szInfoTitle, payload->title.c_str(), _TRUNCATE);
-            wcsncpy_s(nid.szInfo, payload->body.c_str(), _TRUNCATE);
-            nid.dwInfoFlags = NIIF_ERROR;
-            modified = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            winrt::Windows::Data::Xml::Dom::XmlDocument doc;
+            doc.LoadXml(xml);
+            winrt::Windows::UI::Notifications::ToastNotification toast(doc);
+            winrt::Windows::UI::Notifications::ToastNotificationManager::CreateToastNotifier(
+                kToastAumid)
+                .Show(toast);
+
+            Wh_Log(L"[Toast] Shown via WinRT AUMID='%s' isError=%d title='%s'",
+                   kToastAumid, payload->isError ? 1 : 0, payload->title.c_str());
         }
-        Wh_Log(L"[Toast] add=%d modify=%d err=%lu title='%s'",
-               added ? 1 : 0, modified ? 1 : 0, GetLastError(), payload->title.c_str());
-
-        if (added) {
-            ULONGLONG deadline = GetTickCount64() + 6000;
-            while (GetTickCount64() < deadline) {
-                ULONGLONG now = GetTickCount64();
-                DWORD waitMs = (now < deadline) ? static_cast<DWORD>(deadline - now) : 0;
-                if (waitMs == 0) {
-                    break;
-                }
-                MsgWaitForMultipleObjects(0, nullptr, FALSE, waitMs, QS_ALLINPUT);
-                MSG msg{};
-                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-            Shell_NotifyIconW(NIM_DELETE, &nid);
-        }
-        DestroyWindow(hwnd);
+    } catch (const winrt::hresult_error& ex) {
+        Wh_Log(L"[Toast] WinRT error 0x%08lx: %s (title='%s')",
+               static_cast<unsigned long>(ex.code().value),
+               ex.message().c_str(), payload->title.c_str());
+    } catch (...) {
+        Wh_Log(L"[Toast] Unknown exception (title='%s')", payload->title.c_str());
     }
+
+    if (aptInited) {
+        // Clear C++/WinRT's process-global activation factory cache before tearing down
+        // the MTA, otherwise subsequent toast threads reuse stale disconnected proxies.
+        winrt::clear_factory_cache();
+        winrt::uninit_apartment();
+    }
+    ReleaseSRWLockExclusive(&g_toastLock);
 
     delete payload;
     return 0;
 }
 
-void ShowErrorToast(const std::wstring& title, const std::wstring& body) {
-    auto* payload = new ToastPayload{title, body};
-    HANDLE hThread = CreateThread(nullptr, 0, ErrorToastThreadProc, payload, 0, nullptr);
+void ShowToast(const std::wstring& title, const std::wstring& body, bool isError) {
+    auto* payload = new ToastPayload{title, body, isError};
+    HANDLE hThread = CreateThread(nullptr, 0, ToastThreadProc, payload, 0, nullptr);
     if (hThread) {
         CloseHandle(hThread);
     } else {
         delete payload;
     }
+}
+
+void ShowErrorToast(const std::wstring& title, const std::wstring& body) {
+    ShowToast(title, body, true);
+}
+
+// =============================================================================
+// Filesystem & First-Run Official Asset Bootstrap (librime + rime-ice + OpenCC)
+// =============================================================================
+
+constexpr wchar_t kLibrimeVersion[] = L"1.18.0";
+constexpr wchar_t kRimeIceCommitValueName[] = L"rimeIceCommit";
+
+bool IsHexChar(char ch) {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+}
+
+// Fetch latest commit SHA from GitHub API (returns empty on network error or 403/429 rate limit)
+std::wstring FetchLatestRimeIceCommitSha() {
+    constexpr wchar_t kApiUrl[] = L"https://api.github.com/repos/iDvel/rime-ice/commits/main";
+    Wh_Log(L"[Update] Checking latest commit via %s", kApiUrl);
+    const WH_URL_CONTENT* content = Wh_GetUrlContent(kApiUrl, nullptr);
+    if (!content) {
+        Wh_Log(L"[Update] GitHub API request failed (null response), skipping");
+        return {};
+    }
+    int status = content->statusCode;
+    std::string body;
+    if (status == 200 && content->data && content->length > 0) {
+        size_t copyLen = (content->length < 4096) ? content->length : 4096;
+        body.assign(content->data, copyLen);
+    }
+    Wh_FreeUrlContent(content);
+
+    if (status != 200) {
+        Wh_Log(L"[Update] GitHub API returned HTTP %d (rate-limited or unavailable), skipping", status);
+        return {};
+    }
+
+    size_t keyPos = body.find("\"sha\"");
+    if (keyPos == std::string::npos) {
+        Wh_Log(L"[Update] Failed to parse commit sha from GitHub API response (missing key)");
+        return {};
+    }
+    size_t colonPos = body.find(':', keyPos + 5);
+    if (colonPos == std::string::npos) {
+        Wh_Log(L"[Update] Failed to parse commit sha from GitHub API response (missing colon)");
+        return {};
+    }
+    size_t quoteStart = body.find('"', colonPos + 1);
+    if (quoteStart == std::string::npos || quoteStart + 41 > body.size()) {
+        Wh_Log(L"[Update] Failed to parse commit sha from GitHub API response (truncated value)");
+        return {};
+    }
+    std::string sha = body.substr(quoteStart + 1, 40);
+    for (char ch : sha) {
+        if (!IsHexChar(ch)) {
+            Wh_Log(L"[Update] Failed to parse commit sha from GitHub API response (invalid hex)");
+            return {};
+        }
+    }
+    std::wstring wSha = Utf8ToWide(sha.c_str());
+    Wh_Log(L"[Update] Remote latest commit: %.*s", 7, wSha.c_str());
+    return wSha;
+}
+
+bool ValidateRimeIceExtractedDir(const std::wstring& dir) {
+    const wchar_t* requiredFiles[] = {
+        L"default.yaml",
+        L"rime_ice.schema.yaml",
+        L"rime_ice.dict.yaml",
+        L"cn_dicts\\8105.dict.yaml",
+        L"cn_dicts\\base.dict.yaml",
+    };
+    for (const wchar_t* rel : requiredFiles) {
+        if (GetFileAttributesW((dir + L"\\" + rel).c_str()) == INVALID_FILE_ATTRIBUTES) {
+            Wh_Log(L"[Update] Missing required file in snapshot: %s", rel);
+            return false;
+        }
+    }
+    return true;
+}
+
+std::wstring FindSingleExtractedSubdir(const std::wstring& extractDir) {
+    std::wstring innerDir;
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW((extractDir + L"\\*").c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                wcscmp(fd.cFileName, L".") != 0 &&
+                wcscmp(fd.cFileName, L"..") != 0) {
+                innerDir = extractDir + L"\\" + fd.cFileName;
+                break;
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+    return innerDir;
+}
+
+bool FileExists(const std::wstring& path) {
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+std::wstring ExpandEnvPath(const std::wstring& raw) {
+    if (raw.empty()) {
+        return {};
+    }
+    DWORD need = ExpandEnvironmentStringsW(raw.c_str(), nullptr, 0);
+    if (need == 0 || need > 32768) {
+        return TrimTrailingSlashes(raw);
+    }
+    std::wstring out(need, L'\0');
+    DWORD got = ExpandEnvironmentStringsW(raw.c_str(), out.data(), need);
+    if (got == 0) {
+        return TrimTrailingSlashes(raw);
+    }
+    if (!out.empty() && out.back() == L'\0') {
+        out.pop_back();
+    }
+    return TrimTrailingSlashes(out);
+}
+
+std::wstring GetModStorageDir() {
+    wchar_t buf[MAX_PATH] = {};
+    if (Wh_GetModStoragePath(buf, ARRAYSIZE(buf)) > 0 && buf[0] != L'\0') {
+        return TrimTrailingSlashes(buf);
+    }
+    return ExpandEnvPath(L"%LOCALAPPDATA%\\ms-pinyin-rime");
+}
+
+bool CreateDirectoryRecursive(const std::wstring& dir) {
+    if (dir.empty()) {
+        return false;
+    }
+    std::wstring clean = TrimTrailingSlashes(dir);
+    DWORD attr = GetFileAttributesW(clean.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        return true;
+    }
+    size_t pos = clean.find_last_of(L"\\/");
+    if (pos != std::wstring::npos && pos > 2) {
+        CreateDirectoryRecursive(clean.substr(0, pos));
+    }
+    return CreateDirectoryW(clean.c_str(), nullptr) != FALSE || GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+void DeleteDirectoryRecursive(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+                continue;
+            }
+            std::wstring child = dir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                DeleteDirectoryRecursive(child);
+            } else {
+                SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(child.c_str());
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
+bool MoveDirectoryContents(const std::wstring& srcDir, const std::wstring& dstDir) {
+    if (!CreateDirectoryRecursive(dstDir)) {
+        return false;
+    }
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW((srcDir + L"\\*").c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    bool allOk = true;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+            continue;
+        }
+        std::wstring src = srcDir + L"\\" + fd.cFileName;
+        std::wstring dst = dstDir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_COPY_ALLOWED)) {
+                if (!MoveDirectoryContents(src, dst)) {
+                    allOk = false;
+                }
+            }
+        } else {
+            if (!MoveFileExW(src.c_str(), dst.c_str(),
+                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+                if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+                    allOk = false;
+                }
+            }
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+    return allOk;
+}
+
+bool WriteUtf8File(const std::wstring& path, const char* utf8Text) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD len = static_cast<DWORD>(strlen(utf8Text));
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, utf8Text, len, &written, nullptr);
+    CloseHandle(h);
+    return ok && written == len;
+}
+
+bool DownloadUrlToFile(const std::wstring& url, const std::wstring& destPath) {
+    Wh_Log(L"[Bootstrap] Downloading %s", url.c_str());
+    WH_GET_URL_CONTENT_OPTIONS opts{};
+    opts.optionsSize = sizeof(opts);
+    opts.targetFilePath = destPath.c_str();
+
+    const WH_URL_CONTENT* content = Wh_GetUrlContent(url.c_str(), &opts);
+    if (!content) {
+        Wh_Log(L"[Bootstrap] Wh_GetUrlContent returned null for %s", url.c_str());
+        return false;
+    }
+    int status = content->statusCode;
+    Wh_FreeUrlContent(content);
+    if (status < 200 || status >= 300) {
+        Wh_Log(L"[Bootstrap] HTTP %d for %s", status, url.c_str());
+        DeleteFileW(destPath.c_str());
+        return false;
+    }
+    return FileExists(destPath);
+}
+
+bool ExtractArchiveWithTar(const std::wstring& archivePath, const std::wstring& destDir) {
+    if (!CreateDirectoryRecursive(destDir)) {
+        return false;
+    }
+    wchar_t sysDir[MAX_PATH] = {};
+    UINT sysLen = GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
+    std::wstring tarPath = (sysLen > 0 && sysLen < ARRAYSIZE(sysDir))
+                               ? (std::wstring(sysDir) + L"\\tar.exe")
+                               : L"C:\\Windows\\System32\\tar.exe";
+
+    std::wstring cmdLine = L"\"" + tarPath + L"\" -xf \"" + archivePath + L"\" -C \"" + destDir + L"\"";
+    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+    cmdBuf.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(tarPath.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        Wh_Log(L"[Bootstrap] CreateProcessW(tar.exe) failed err=%lu", GetLastError());
+        return false;
+    }
+
+    HANDLE waits[2] = {pi.hProcess, g_stopEvent};
+    DWORD waitCount = g_stopEvent ? 2 : 1;
+    DWORD wr = WaitForMultipleObjects(waitCount, waits, FALSE, 180000);
+    DWORD exitCode = 1;
+    if (wr == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (exitCode != 0) {
+        Wh_Log(L"[Bootstrap] tar.exe exited with code=%lu for '%s'", exitCode, archivePath.c_str());
+    }
+    return exitCode == 0;
+}
+
+bool EnsureRuntimeBootstrapped(const BridgeSettings& cfg, bool& didBootstrap) {
+    didBootstrap = false;
+#ifdef _WIN64
+    constexpr wchar_t kArchDir[] = L"x64";
+#else
+    constexpr wchar_t kArchDir[] = L"x86";
+#endif
+    std::wstring binArchDir = cfg.storageDir + L"\\bin\\" + kArchDir;
+    std::wstring dllPath = binArchDir + L"\\rime.dll";
+    bool needDll = !FileExists(dllPath) && !FileExists(cfg.storageDir + L"\\bin\\rime.dll");
+    bool needData = cfg.useDefaultDataDir && !FileExists(cfg.userDataDir + L"\\default.yaml");
+
+    if (!needDll && !needData) {
+        return true;
+    }
+
+    didBootstrap = true;
+    ShowToast(L"ms-pinyin-rime 首次初始化",
+              L"正在下载 librime 引擎与雾凇词库，完成后自动接管输入...",
+              false);
+
+    std::wstring tempRoot = cfg.storageDir + L"\\_tmp_" + std::to_wstring(GetTickCount64());
+    CreateDirectoryRecursive(tempRoot);
+
+    bool ok = true;
+
+    if (needDll && !g_stopRequested.load(std::memory_order_acquire)) {
+        std::wstring url = std::wstring(L"https://github.com/rime/librime/releases/download/") +
+                           kLibrimeVersion + L"/rime-" + kLibrimeVersion +
+                           L"-Windows-msvc-" + kArchDir + L".7z";
+        std::wstring archive = tempRoot + L"\\librime.7z";
+        std::wstring extractDir = tempRoot + L"\\librime";
+        if (!DownloadUrlToFile(url, archive) || !ExtractArchiveWithTar(archive, extractDir)) {
+            ShowErrorToast(L"librime 下载失败",
+                           L"请检查网络连接，或手动将 rime.dll 放入：" + binArchDir);
+            ok = false;
+        } else {
+            CreateDirectoryRecursive(binArchDir);
+            std::wstring srcDll = extractDir + L"\\dist\\lib\\rime.dll";
+            if (!CopyFileW(srcDll.c_str(), dllPath.c_str(), FALSE)) {
+                Wh_Log(L"[Bootstrap] CopyFileW('%s' -> '%s') failed err=%lu",
+                       srcDll.c_str(), dllPath.c_str(), GetLastError());
+                ShowErrorToast(L"librime 安装失败", L"无法写入 " + dllPath);
+                ok = false;
+            }
+        }
+    }
+
+    if (ok && needData && !g_stopRequested.load(std::memory_order_acquire)) {
+        std::wstring latestSha = FetchLatestRimeIceCommitSha();
+        std::wstring url = latestSha.empty()
+                               ? L"https://github.com/iDvel/rime-ice/archive/refs/heads/main.zip"
+                               : (L"https://github.com/iDvel/rime-ice/archive/" + latestSha + L".zip");
+        std::wstring archive = tempRoot + L"\\rime-ice.zip";
+        std::wstring extractDir = tempRoot + L"\\rime-ice";
+        if (!DownloadUrlToFile(url, archive) || !ExtractArchiveWithTar(archive, extractDir)) {
+            ShowErrorToast(L"雾凇词库下载失败",
+                           L"请检查网络连接，或手动将 rime-ice 放入：" + cfg.userDataDir);
+            ok = false;
+        } else {
+            std::wstring innerDir = FindSingleExtractedSubdir(extractDir);
+            if (innerDir.empty() || !ValidateRimeIceExtractedDir(innerDir) ||
+                !MoveDirectoryContents(innerDir, cfg.userDataDir)) {
+                ShowErrorToast(L"雾凇词库解压失败", L"无法写入目录：" + cfg.userDataDir);
+                ok = false;
+            } else {
+                if (!latestSha.empty()) {
+                    Wh_SetStringValue(kRimeIceCommitValueName, latestSha.c_str());
+                }
+                // Download OpenCC s2t dictionaries for Simplified/Traditional sync
+                std::wstring openccDir = cfg.userDataDir + L"\\opencc";
+                CreateDirectoryRecursive(openccDir);
+                const wchar_t* s2tFiles[] = {L"STPhrases.txt", L"STCharacters.txt"};
+                for (const wchar_t* f : s2tFiles) {
+                    std::wstring dst = openccDir + L"\\" + f;
+                    if (!FileExists(dst)) {
+                        std::wstring s2tUrl =
+                            std::wstring(L"https://raw.githubusercontent.com/BYVoid/OpenCC/master/data/dictionary/") + f;
+                        DownloadUrlToFile(s2tUrl, dst);
+                    }
+                }
+                std::wstring s2tJsonPath = openccDir + L"\\s2t.json";
+                if (!FileExists(s2tJsonPath)) {
+                    static constexpr char kS2tJson[] =
+                        "{\n"
+                        "  \"name\": \"Simplified Chinese to Traditional Chinese\",\n"
+                        "  \"segmentation\": { \"type\": \"mmseg\", \"dict\": { \"type\": \"text\", \"file\": \"STPhrases.txt\" } },\n"
+                        "  \"conversion_chain\": [{ \"dict\": { \"type\": \"group\", \"dicts\": [\n"
+                        "    { \"type\": \"text\", \"file\": \"STPhrases.txt\" },\n"
+                        "    { \"type\": \"text\", \"file\": \"STCharacters.txt\" }\n"
+                        "  ] } }]\n"
+                        "}\n";
+                    WriteUtf8File(s2tJsonPath, kS2tJson);
+                }
+
+                // Write minimal default.custom.yaml only if absent (avoid Shift/F4 conflict with MS Pinyin)
+                std::wstring defaultCustomPath = cfg.userDataDir + L"\\default.custom.yaml";
+                if (!FileExists(defaultCustomPath)) {
+                    static constexpr char kDefaultCustom[] =
+                        "patch:\n"
+                        "  schema_list:\n"
+                        "    - schema: rime_ice\n"
+                        "  switcher/hotkeys: []\n"
+                        "  ascii_composer/switch_key/Shift_L: noop\n"
+                        "  ascii_composer/switch_key/Shift_R: noop\n"
+                        "  ascii_composer/switch_key/Control_L: noop\n"
+                        "  ascii_composer/switch_key/Control_R: noop\n";
+                    WriteUtf8File(defaultCustomPath, kDefaultCustom);
+                }
+            }
+        }
+    }
+
+    DeleteDirectoryRecursive(tempRoot);
+    return ok && !g_stopRequested.load(std::memory_order_acquire);
 }
 
 void RimeNotificationCallback(void* /*context_object*/,
@@ -716,13 +1283,25 @@ void RimeNotificationCallback(void* /*context_object*/,
 
 BridgeSettings ReadBridgeSettings() {
     BridgeSettings s;
-    PCWSTR rawDir = Wh_GetStringSetting(L"rimeDir");
-    if (rawDir && *rawDir) {
-        s.rimeDir = TrimTrailingSlashes(rawDir);
+    s.storageDir = GetModStorageDir();
+
+    PCWSTR rawUserDir = Wh_GetStringSetting(L"userDataDir");
+    if (rawUserDir && *rawUserDir) {
+        s.userDataDir = ExpandEnvPath(rawUserDir);
+        s.useDefaultDataDir = false;
     } else {
-        s.rimeDir = L"C:\\Users\\17904\\Desktop\\ms-pinyin-rime\\rime-runtime";
+        s.userDataDir = s.storageDir + L"\\data";
+        s.useDefaultDataDir = true;
     }
-    Wh_FreeStringSetting(rawDir);
+    Wh_FreeStringSetting(rawUserDir);
+
+    PCWSTR rawSharedDir = Wh_GetStringSetting(L"sharedDataDir");
+    if (rawSharedDir && *rawSharedDir) {
+        s.sharedDataDir = ExpandEnvPath(rawSharedDir);
+    } else {
+        s.sharedDataDir = s.userDataDir;
+    }
+    Wh_FreeStringSetting(rawSharedDir);
 
     PCWSTR rawSchema = Wh_GetStringSetting(L"schemaId");
     if (rawSchema && *rawSchema) {
@@ -732,6 +1311,7 @@ BridgeSettings ReadBridgeSettings() {
     }
     Wh_FreeStringSetting(rawSchema);
 
+    s.autoUpdateRimeIce = Wh_GetIntSetting(L"autoUpdateRimeIce") != 0;
     s.logVerbose = Wh_GetIntSetting(L"logVerbose") != 0;
     return s;
 }
@@ -739,21 +1319,26 @@ BridgeSettings ReadBridgeSettings() {
 bool InitRimeEngineLocked(const BridgeSettings& cfg, bool fullDeploy) {
     g_rimeReady.store(false, std::memory_order_release);
 
+    bool didBootstrap = false;
+    if (!EnsureRuntimeBootstrapped(cfg, didBootstrap)) {
+        return false;
+    }
+
 #ifdef _WIN64
     constexpr wchar_t kArchDir[] = L"x64";
 #else
     constexpr wchar_t kArchDir[] = L"x86";
 #endif
-    std::wstring binDir = cfg.rimeDir + L"\\bin\\" + kArchDir;
+    std::wstring binDir = cfg.storageDir + L"\\bin\\" + kArchDir;
     std::wstring dllPath = binDir + L"\\rime.dll";
-    if (GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        binDir = cfg.rimeDir + L"\\bin";
+    if (!FileExists(dllPath)) {
+        binDir = cfg.storageDir + L"\\bin";
         dllPath = binDir + L"\\rime.dll";
     }
-    std::wstring dataDir = cfg.rimeDir + L"\\data";
-    std::wstring logDir = cfg.rimeDir + L"\\logs";
+    std::wstring logDir = cfg.storageDir + L"\\logs";
 
-    CreateDirectoryW(logDir.c_str(), nullptr);
+    CreateDirectoryRecursive(logDir);
+    CreateDirectoryRecursive(cfg.userDataDir);
 
     if (!g_hRimeDll) {
         SetDllDirectoryW(binDir.c_str());
@@ -763,7 +1348,7 @@ bool InitRimeEngineLocked(const BridgeSettings& cfg, bool fullDeploy) {
             Wh_Log(L"[Rime] LoadLibraryW failed (%s): '%s' err=%lu",
                    kArchDir, dllPath.c_str(), err);
             ShowErrorToast(L"ms-pinyin-rime 启动失败",
-                           L"无法加载 rime.dll (err=" + std::to_wstring(err) + L")，请检查 rimeDir 配置。");
+                           L"无法加载 rime.dll (err=" + std::to_wstring(err) + L")，目录：" + binDir);
             return false;
         }
         using RimeGetApi_t = RimeApi* (*)();
@@ -796,14 +1381,15 @@ bool InitRimeEngineLocked(const BridgeSettings& cfg, bool fullDeploy) {
         g_rimeApi->finalize();
     }
 
-    g_dataDirUtf8 = WideToUtf8(dataDir);
+    g_sharedDataDirUtf8 = WideToUtf8(cfg.sharedDataDir);
+    g_userDataDirUtf8 = WideToUtf8(cfg.userDataDir);
     g_logDirUtf8 = WideToUtf8(logDir);
     std::wstring errorLogPath = logDir + L"\\rime.ms-pinyin-rime.ERROR";
     uint64_t errLogBefore = g_setupCalled ? GetFileSizeU64(errorLogPath) : 0;
 
     RIME_STRUCT(RimeTraits, traits);
-    traits.shared_data_dir = g_dataDirUtf8.c_str();
-    traits.user_data_dir = g_dataDirUtf8.c_str();
+    traits.shared_data_dir = g_sharedDataDirUtf8.c_str();
+    traits.user_data_dir = g_userDataDirUtf8.c_str();
     traits.log_dir = g_logDirUtf8.c_str();
     traits.distribution_name = "ms-pinyin-rime";
     traits.distribution_code_name = "ms-pinyin-rime";
@@ -855,12 +1441,17 @@ bool InitRimeEngineLocked(const BridgeSettings& cfg, bool fullDeploy) {
                static_cast<unsigned long long>(errLogAfter),
                summary.c_str());
         ShowErrorToast(L"Rime 配置加载出错", summary);
+    } else if (didBootstrap) {
+        ShowToast(L"ms-pinyin-rime 已就绪",
+                  L"librime 引擎与雾凇词库部署完成，现在可以直接输入。",
+                  false);
     }
 
     g_rimeReady.store(true, std::memory_order_release);
-    Wh_Log(L"[Rime] Engine ready (sid=%llu dataDir='%s')",
+    Wh_Log(L"[Rime] Engine ready (sid=%llu userData='%s' sharedData='%s')",
            static_cast<unsigned long long>(g_sessionId),
-           dataDir.c_str());
+           cfg.userDataDir.c_str(),
+           cfg.sharedDataDir.c_str());
     return true;
 }
 
@@ -1366,13 +1957,124 @@ HANDLE CreateBridgePipeInstance() {
     return hPipe;
 }
 
+DWORD WINAPI CheckRimeIceUpdateThreadProc(LPVOID /*param*/) {
+    AcquireSRWLockShared(&g_rimeLock);
+    BridgeSettings cfg = g_settings;
+    ReleaseSRWLockShared(&g_rimeLock);
+
+    if (!cfg.autoUpdateRimeIce || !cfg.useDefaultDataDir ||
+        g_stopRequested.load(std::memory_order_acquire)) {
+        Wh_Log(L"[Update] Skipped (autoUpdate=%d useDefaultDataDir=%d stop=%d)",
+               cfg.autoUpdateRimeIce ? 1 : 0,
+               cfg.useDefaultDataDir ? 1 : 0,
+               g_stopRequested.load(std::memory_order_acquire) ? 1 : 0);
+        return 0;
+    }
+
+    Wh_Log(L"[Update] Background update check started");
+    std::wstring latestSha = FetchLatestRimeIceCommitSha();
+    if (latestSha.empty() || g_stopRequested.load(std::memory_order_acquire)) {
+        return 0;
+    }
+
+    wchar_t savedBuf[64] = {};
+    Wh_GetStringValue(kRimeIceCommitValueName, savedBuf, ARRAYSIZE(savedBuf));
+    if (_wcsicmp(savedBuf, latestSha.c_str()) == 0) {
+        Wh_Log(L"[Update] rime-ice already up to date (%.*s)", 7, latestSha.c_str());
+        return 0;
+    }
+
+    Wh_Log(L"[Update] New rime-ice commit detected: %.*s (local=%s), downloading...",
+           7, latestSha.c_str(), savedBuf[0] ? savedBuf : L"none");
+
+    std::wstring tempRoot = cfg.storageDir + L"\\_upd_" + std::to_wstring(GetTickCount64());
+    CreateDirectoryRecursive(tempRoot);
+
+    std::wstring url = L"https://github.com/iDvel/rime-ice/archive/" + latestSha + L".zip";
+    std::wstring archive = tempRoot + L"\\rime-ice.zip";
+    std::wstring extractDir = tempRoot + L"\\rime-ice";
+
+    bool ok = DownloadUrlToFile(url, archive) && ExtractArchiveWithTar(archive, extractDir);
+    std::wstring innerDir = ok ? FindSingleExtractedSubdir(extractDir) : L"";
+    if (!ok || innerDir.empty() || !ValidateRimeIceExtractedDir(innerDir)) {
+        Wh_Log(L"[Update] Download or validation failed for commit %.*s, keeping existing data",
+               7, latestSha.c_str());
+        DeleteDirectoryRecursive(tempRoot);
+        return 0;
+    }
+
+    if (g_stopRequested.load(std::memory_order_acquire)) {
+        DeleteDirectoryRecursive(tempRoot);
+        return 0;
+    }
+
+    // Preserve user custom_phrase.txt if already present
+    if (FileExists(cfg.userDataDir + L"\\custom_phrase.txt")) {
+        DeleteFileW((innerDir + L"\\custom_phrase.txt").c_str());
+    }
+
+    AcquireSRWLockExclusive(&g_rimeLock);
+    if (!g_stopRequested.load(std::memory_order_acquire) &&
+        g_settings.useDefaultDataDir &&
+        g_settings.userDataDir == cfg.userDataDir &&
+        g_rimeApi && g_rimeReady.load(std::memory_order_relaxed)) {
+        if (MoveDirectoryContents(innerDir, cfg.userDataDir)) {
+            std::wstring errorLogPath = cfg.storageDir + L"\\logs\\rime.ms-pinyin-rime.ERROR";
+            uint64_t errBefore = GetFileSizeU64(errorLogPath);
+            g_deployFailed.store(false, std::memory_order_release);
+
+            if (g_rimeApi->start_maintenance) {
+                g_rimeApi->start_maintenance(0);
+                if (g_rimeApi->join_maintenance_thread) {
+                    g_rimeApi->join_maintenance_thread();
+                }
+            }
+            if (g_desiredPageSize >= 1 && g_desiredPageSize <= 10) {
+                if (PatchBuiltSchemaPageSize(g_settings, g_desiredPageSize)) {
+                    g_appliedPageSize = g_desiredPageSize;
+                }
+            }
+            bool sessOk = RecreateSessionLocked(g_settings);
+            uint64_t errAfter = GetFileSizeU64(errorLogPath);
+            if (sessOk && !g_deployFailed.load(std::memory_order_acquire) && errAfter <= errBefore) {
+                Wh_SetStringValue(kRimeIceCommitValueName, latestSha.c_str());
+                Wh_Log(L"[Update] rime-ice updated and deployed cleanly to %.*s",
+                       7, latestSha.c_str());
+            } else {
+                Wh_Log(L"[Update] rime-ice deploy reported errors for %.*s (sessOk=%d deployFailed=%d err=%llu->%llu)",
+                       7, latestSha.c_str(),
+                       sessOk ? 1 : 0,
+                       g_deployFailed.load(std::memory_order_acquire) ? 1 : 0,
+                       static_cast<unsigned long long>(errBefore),
+                       static_cast<unsigned long long>(errAfter));
+            }
+        } else {
+            Wh_Log(L"[Update] Failed to apply extracted files into '%s'", cfg.userDataDir.c_str());
+        }
+    }
+    ReleaseSRWLockExclusive(&g_rimeLock);
+
+    DeleteDirectoryRecursive(tempRoot);
+    return 0;
+}
+
 DWORD WINAPI PipeServerThreadProc(LPVOID /*param*/) {
     Wh_Log(L"[Bridge] Server thread started (PID=%lu)", GetCurrentProcessId());
 
     // Initialize Rime on the worker thread so WhTool_ModInit never blocks Windhawk startup.
     AcquireSRWLockExclusive(&g_rimeLock);
-    InitRimeEngineLocked(g_settings, false);
+    bool initOk = InitRimeEngineLocked(g_settings, false);
+    bool shouldCheckUpdate = initOk && g_settings.autoUpdateRimeIce && g_settings.useDefaultDataDir;
     ReleaseSRWLockExclusive(&g_rimeLock);
+
+    if (shouldCheckUpdate && !g_stopRequested.load(std::memory_order_acquire)) {
+        Wh_Log(L"[Update] Spawning background rime-ice update check thread");
+        g_updateThread = CreateThread(nullptr, 0, CheckRimeIceUpdateThreadProc, nullptr, 0, nullptr);
+    } else if (initOk) {
+        Wh_Log(L"[Update] Update check not scheduled (autoUpdate=%d useDefaultDataDir=%d)",
+               g_settings.autoUpdateRimeIce ? 1 : 0,
+               g_settings.useDefaultDataDir ? 1 : 0);
+    }
 
     HANDLE hIoEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!hIoEvent) {
@@ -1473,12 +2175,13 @@ void WhTool_ModSettingsChanged() {
     g_logVerbose.store(next.logVerbose, std::memory_order_relaxed);
 
     AcquireSRWLockExclusive(&g_rimeLock);
-    bool dirChanged = (next.rimeDir != g_settings.rimeDir);
+    bool dirChanged = (next.userDataDir != g_settings.userDataDir) ||
+                      (next.sharedDataDir != g_settings.sharedDataDir);
     bool schemaChanged = (next.schemaId != g_settings.schemaId);
     g_settings = next;
 
     if (dirChanged) {
-        Wh_Log(L"[Bridge] rimeDir changed, reinitializing Rime");
+        Wh_Log(L"[Bridge] Rime data directory changed, reinitializing Rime");
         InitRimeEngineLocked(g_settings, false);
     } else if (schemaChanged && g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed)) {
         g_appliedPageSize = 0;
@@ -1504,10 +2207,16 @@ void WhTool_ModUninit() {
         CloseHandle(g_serverThread);
         g_serverThread = nullptr;
     }
+    if (g_updateThread) {
+        WaitForSingleObject(g_updateThread, 2000);
+        CloseHandle(g_updateThread);
+        g_updateThread = nullptr;
+    }
     if (g_stopEvent) {
         CloseHandle(g_stopEvent);
         g_stopEvent = nullptr;
     }
+    RemoveToastAumidRegistration();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
