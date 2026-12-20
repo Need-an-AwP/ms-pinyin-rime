@@ -111,6 +111,47 @@ try {
             Copy-Item (Join-Path $iceDir "opencc\$f") (Join-Path $DataDir "opencc\") -Force
         }
 
+        Write-Host "[opencc] Downloading Simplified-to-Traditional dictionaries (s2t) ..." -ForegroundColor Cyan
+        $openccDir = Join-Path $DataDir "opencc"
+        $openccBaseUrl = "https://raw.githubusercontent.com/BYVoid/OpenCC/master/data/dictionary"
+        foreach ($dictFile in @("STPhrases.txt", "STCharacters.txt")) {
+            Invoke-Checked -FilePath "curl.exe" -ArgumentList @(
+                "-fL", "--retry", "3",
+                "-o", (Join-Path $openccDir $dictFile),
+                "$openccBaseUrl/$dictFile"
+            )
+        }
+        $s2tJson = @'
+{
+  "name": "Simplified Chinese to Traditional Chinese",
+  "segmentation": {
+    "type": "mmseg",
+    "dict": {
+      "type": "text",
+      "file": "STPhrases.txt"
+    }
+  },
+  "conversion_chain": [
+    {
+      "dict": {
+        "type": "group",
+        "dicts": [
+          {
+            "type": "text",
+            "file": "STPhrases.txt"
+          },
+          {
+            "type": "text",
+            "file": "STCharacters.txt"
+          }
+        ]
+      }
+    }
+  ]
+}
+'@
+        [System.IO.File]::WriteAllText((Join-Path $openccDir "s2t.json"), $s2tJson, (New-Object System.Text.UTF8Encoding($false)))
+
         $rootFiles = @(
             "default.yaml",
             "rime_ice.schema.yaml",

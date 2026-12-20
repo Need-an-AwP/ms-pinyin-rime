@@ -1,5 +1,5 @@
-# ms-pinyin-rime patch over upstream full rime_ice.schema.yaml (with Lua enabled)
-# Keeps all Lua processors/translators/filters intact; only trims unbundled radical_pinyin and s2t traditionalize.
+# ms-pinyin-rime patch over upstream full rime_ice.schema.yaml (with Lua & OpenCC s2t enabled)
+# Keeps all Lua processors/translators/filters and traditionalize intact; only trims unbundled radical_pinyin.
 patch:
   schema/dependencies:
     - melt_eng
@@ -30,6 +30,7 @@ patch:
     - lua_filter@*long_word_filter
     - lua_filter@*reduce_english_filter
     - simplifier@emoji
+    - simplifier@traditionalize
     - uniquifier
   recognizer/patterns/radical_lookup: null
   pin_cand_filter:

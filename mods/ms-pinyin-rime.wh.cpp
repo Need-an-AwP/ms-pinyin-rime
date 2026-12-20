@@ -88,6 +88,13 @@ enum class ReqOp : uint32_t {
     SetPageSize = 6,
     Highlight = 7,
     LoadMore = 8,
+    SyncOptions = 9,
+};
+
+enum OptionBits : uint32_t {
+    kOptTraditional = 1u << 0,
+    kOptAsciiPunct = 1u << 1,
+    kOptFullShape = 1u << 2,
 };
 
 enum RespFlags : uint32_t {
@@ -202,6 +209,11 @@ ULONGLONG g_reconnectAfterTick = 0;
 
 std::atomic<uint32_t> g_desiredPageSize{0};
 std::atomic<uint32_t> g_syncedPageSize{0};
+std::atomic<int32_t> g_desiredTraditional{-1};
+std::atomic<int32_t> g_syncedTraditional{-1};
+std::atomic<int32_t> g_desiredAsciiPunct{-1};
+std::atomic<int32_t> g_syncedAsciiPunct{-1};
+std::atomic<void*> g_activeProcessorContext{nullptr};
 std::atomic<uint32_t> g_lastSubmittedCandCount{0};
 std::atomic<uint32_t> g_lastSubmittedPageSize{5};
 std::atomic<int32_t> g_lastHighlightedIndex{-1};
@@ -350,6 +362,38 @@ bool SetCoreTextKeyEventHandled(void* pKeyEventArgs, bool handled) {
     return SUCCEEDED(hr);
 }
 
+// Query modifier state from ICoreTextInputMethodContext::GetKeyState (vtbl[17], +0x88),
+// matching ChxIME::InputMethodHostTSF3::CheckKeyStatus. Win32 GetKeyState() reads ctfmon's
+// own thread queue, which does not receive WM_KEYDOWN from foreground apps over TSF3 RPC.
+bool QueryCoreTextKeyState(void* pContext, uint32_t vk, uint32_t& outState) {
+    outState = 0;
+    if (!pContext) {
+        return false;
+    }
+    void** ctxVtbl = *reinterpret_cast<void***>(pContext);
+    if (!ctxVtbl || !ctxVtbl[17]) {
+        return false;
+    }
+    using GetKeyState_t = HRESULT(WINAPI*)(void*, uint32_t, uint32_t*);
+    return SUCCEEDED(reinterpret_cast<GetKeyState_t>(ctxVtbl[17])(pContext, vk, &outState));
+}
+
+bool IsContextKeyDown(void* pContext, uint32_t vk) {
+    uint32_t state = 0;
+    if (QueryCoreTextKeyState(pContext, vk, state)) {
+        return (state & 0x1u) != 0;  // CoreVirtualKeyStates::Down
+    }
+    return (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
+}
+
+bool IsContextKeyLocked(void* pContext, uint32_t vk) {
+    uint32_t state = 0;
+    if (QueryCoreTextKeyState(pContext, vk, state)) {
+        return (state & 0x2u) != 0;  // CoreVirtualKeyStates::Locked
+    }
+    return (GetKeyState(static_cast<int>(vk)) & 1) != 0;
+}
+
 // =============================================================================
 // Named Pipe Client (Overlapped + Timeout + Fail-Open Backoff)
 // =============================================================================
@@ -400,6 +444,8 @@ bool EnsurePipeConnectedLocked() {
 
     g_hPipe = h;
     g_syncedPageSize.store(0, std::memory_order_release);
+    g_syncedTraditional.store(-1, std::memory_order_release);
+    g_syncedAsciiPunct.store(-1, std::memory_order_release);
     Wh_Log(L"[Pipe] Connected to %s", kPipeName);
     return true;
 }
@@ -657,11 +703,59 @@ EditBuf_RefreshComposition_t EditBuf_RefreshComposition_Original = nullptr;
 using ImeSettingHelper_GetCWCandidateCountSetting_t = HRESULT(__cdecl*)(unsigned long* pCount);
 ImeSettingHelper_GetCWCandidateCountSetting_t ImeSettingHelper_GetCWCandidateCountSetting = nullptr;
 
+using ImeSettingHelper_GetImeOutputCharset_t = HRESULT(__cdecl*)(unsigned long* pCharset);
+ImeSettingHelper_GetImeOutputCharset_t ImeSettingHelper_GetImeOutputCharset = nullptr;
+
+using ImeSettingHelper_SetImeOutputCharset_t = HRESULT(__cdecl*)(unsigned long charset);
+ImeSettingHelper_SetImeOutputCharset_t ImeSettingHelper_SetImeOutputCharset_Original = nullptr;
+
 using ImeConfigMgr_OnUpdate_t = HRESULT(WH_THISCALL*)(THIS_DECL);
 ImeConfigMgr_OnUpdate_t ImeConfigMgr_OnUpdate_Original = nullptr;
 
 using ProcCtx_RefreshImeSettings_t = HRESULT(WH_THISCALL*)(THIS_DECL);
 ProcCtx_RefreshImeSettings_t ProcCtx_RefreshImeSettings_Original = nullptr;
+
+using ProcCtx_SetConversionMode_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned long mode);
+ProcCtx_SetConversionMode_t ProcCtx_SetConversionMode_Original = nullptr;
+
+using ProcCtx_ToggleInputMode_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned long modeFlag);
+ProcCtx_ToggleInputMode_t ProcCtx_ToggleInputMode_Original = nullptr;
+
+using ProcCtx_IsChinesePunctuation_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+ProcCtx_IsChinesePunctuation_t ProcCtx_IsChinesePunctuation = nullptr;
+
+void UpdateDesiredAsciiPunct(int32_t asciiPunct, const wchar_t* source) {
+    int32_t prev = g_desiredAsciiPunct.exchange(asciiPunct, std::memory_order_acq_rel);
+    if (prev != asciiPunct) {
+        Wh_Log(L"[Sync] %s -> ascii_punct=%d (prev=%d)", source, asciiPunct, prev);
+    }
+}
+
+void RefreshNativePunctuation(void* pProcCtx) {
+    if (!pProcCtx) {
+        return;
+    }
+    HRESULT hr = E_FAIL;
+    if (ProcCtx_IsChinesePunctuation) {
+        hr = ProcCtx_IsChinesePunctuation(
+#ifdef _WIN64
+            pProcCtx
+#else
+            pProcCtx, nullptr
+#endif
+        );
+    } else {
+        // Fallback: IProcessorContext::IsChinesePunctuation is vtbl[17] (+0x88) on ChxIME::ProcessorContext
+        void** vtbl = *reinterpret_cast<void***>(pProcCtx);
+        if (vtbl && vtbl[17]) {
+            using IsChinesePunctVtbl_t = HRESULT(WINAPI*)(void*);
+            hr = reinterpret_cast<IsChinesePunctVtbl_t>(vtbl[17])(pProcCtx);
+        }
+    }
+    if (hr == S_OK || hr == S_FALSE) {
+        UpdateDesiredAsciiPunct((hr == S_OK) ? 0 : 1, L"IsChinesePunctuation");
+    }
+}
 
 void RefreshNativeCandidateCount() {
     if (!ImeSettingHelper_GetCWCandidateCountSetting) {
@@ -673,6 +767,21 @@ void RefreshNativeCandidateCount() {
         uint32_t prev = g_desiredPageSize.exchange(static_cast<uint32_t>(count), std::memory_order_acq_rel);
         if (prev != count) {
             Wh_Log(L"[Sync] Native candidate count=%lu (prev=%u)", count, prev);
+        }
+    }
+}
+
+void RefreshNativeOutputCharset() {
+    if (!ImeSettingHelper_GetImeOutputCharset) {
+        return;
+    }
+    unsigned long charset = 0;
+    HRESULT hr = ImeSettingHelper_GetImeOutputCharset(&charset);
+    if (SUCCEEDED(hr)) {
+        int32_t trad = (charset != 0) ? 1 : 0;
+        int32_t prev = g_desiredTraditional.exchange(trad, std::memory_order_acq_rel);
+        if (prev != trad) {
+            Wh_Log(L"[Sync] Native output charset=%lu -> traditional=%d (prev=%d)", charset, trad, prev);
         }
     }
 }
@@ -691,6 +800,49 @@ void SyncPageSizeIfNeeded() {
         syncResp.valid && syncResp.isReady && syncResp.handled) {
         g_syncedPageSize.store(desired, std::memory_order_release);
         Wh_Log(L"[Sync] Synced Rime page_size=%u", desired);
+    }
+}
+
+void SyncOptionsIfNeeded() {
+    int32_t desiredTrad = g_desiredTraditional.load(std::memory_order_acquire);
+    if (desiredTrad < 0) {
+        RefreshNativeOutputCharset();
+        desiredTrad = g_desiredTraditional.load(std::memory_order_acquire);
+    }
+    if (void* pProcCtx = g_activeProcessorContext.load(std::memory_order_acquire)) {
+        RefreshNativePunctuation(pProcCtx);
+    }
+    int32_t desiredPunct = g_desiredAsciiPunct.load(std::memory_order_acquire);
+
+    uint32_t validMask = 0;
+    uint32_t valueMask = 0;
+    if (desiredTrad >= 0 && desiredTrad != g_syncedTraditional.load(std::memory_order_acquire)) {
+        validMask |= kOptTraditional;
+        if (desiredTrad != 0) {
+            valueMask |= kOptTraditional;
+        }
+    }
+    if (desiredPunct >= 0 && desiredPunct != g_syncedAsciiPunct.load(std::memory_order_acquire)) {
+        validMask |= kOptAsciiPunct;
+        if (desiredPunct != 0) {
+            valueMask |= kOptAsciiPunct;
+        }
+    }
+    if (validMask == 0) {
+        return;
+    }
+
+    ParsedResponse syncResp;
+    if (SendBridgeRequest(ReqOp::SyncOptions, validMask, valueMask, 0, syncResp) &&
+        syncResp.valid && syncResp.isReady && syncResp.handled) {
+        if (validMask & kOptTraditional) {
+            g_syncedTraditional.store(desiredTrad, std::memory_order_release);
+        }
+        if (validMask & kOptAsciiPunct) {
+            g_syncedAsciiPunct.store(desiredPunct, std::memory_order_release);
+        }
+        Wh_Log(L"[Sync] Synced Rime options valid=0x%X value=0x%X (trad=%d ascii_punct=%d)",
+               validMask, valueMask, desiredTrad, desiredPunct);
     }
 }
 
@@ -1202,11 +1354,11 @@ HRESULT WH_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* pK
         return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
     }
 
-    bool winDown = (GetKeyState(VK_LWIN) & 0x8000) != 0 || (GetKeyState(VK_RWIN) & 0x8000) != 0;
-    bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-    bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
-    bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-    bool capsOn = (GetKeyState(VK_CAPITAL) & 1) != 0;
+    bool winDown = IsContextKeyDown(pContext, VK_LWIN) || IsContextKeyDown(pContext, VK_RWIN);
+    bool ctrlDown = IsContextKeyDown(pContext, VK_CONTROL);
+    bool altDown = IsContextKeyDown(pContext, VK_MENU);
+    bool shiftDown = IsContextKeyDown(pContext, VK_SHIFT);
+    bool capsOn = IsContextKeyLocked(pContext, VK_CAPITAL);
     bool composing = g_isComposing.load(std::memory_order_acquire);
 
     // Always bypass Win shortcuts; bypass Ctrl/Alt/CapsLock/English mode when not composing
@@ -1229,6 +1381,7 @@ HRESULT WH_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* pK
     if (!composing) {
         SyncPageSizeIfNeeded();
     }
+    SyncOptionsIfNeeded();
 
     ParsedResponse resp;
     bool rpcOk = SendBridgeRequest(ReqOp::Key, keysym, mask, key.virtualKey, resp);
@@ -1369,15 +1522,49 @@ HRESULT WH_THISCALL CandClient_HideAll_Hook(THIS_DECL) {
     return CandClient_HideAll_Original(THIS_PASS);
 }
 
+HRESULT __cdecl ImeSettingHelper_SetImeOutputCharset_Hook(unsigned long charset) {
+    HRESULT hr = ImeSettingHelper_SetImeOutputCharset_Original(charset);
+    if (SUCCEEDED(hr)) {
+        int32_t trad = (charset != 0) ? 1 : 0;
+        int32_t prev = g_desiredTraditional.exchange(trad, std::memory_order_acq_rel);
+        if (prev != trad) {
+            Wh_Log(L"[Sync] SetImeOutputCharset(%lu) -> traditional=%d", charset, trad);
+        }
+    } else {
+        RefreshNativeOutputCharset();
+    }
+    return hr;
+}
+
 HRESULT WH_THISCALL ImeConfigMgr_OnUpdate_Hook(THIS_DECL) {
     HRESULT hr = ImeConfigMgr_OnUpdate_Original(THIS_PASS);
     RefreshNativeCandidateCount();
+    RefreshNativeOutputCharset();
     return hr;
 }
 
 HRESULT WH_THISCALL ProcCtx_RefreshImeSettings_Hook(THIS_DECL) {
+    g_activeProcessorContext.store(pThis, std::memory_order_release);
     HRESULT hr = ProcCtx_RefreshImeSettings_Original(THIS_PASS);
     RefreshNativeCandidateCount();
+    RefreshNativeOutputCharset();
+    RefreshNativePunctuation(pThis);
+    return hr;
+}
+
+HRESULT WH_THISCALL ProcCtx_SetConversionMode_Hook(THIS_DECL_COMMA unsigned long mode) {
+    g_activeProcessorContext.store(pThis, std::memory_order_release);
+    HRESULT hr = ProcCtx_SetConversionMode_Original(THIS_PASS_COMMA mode);
+    // Bit 7 (0x80, IME_CMODE_SYMBOL) = Chinese punctuation in ChxIME::ProcessorContext::SetConversionMode
+    int32_t asciiPunct = (mode & 0x80u) ? 0 : 1;
+    UpdateDesiredAsciiPunct(asciiPunct, L"SetConversionMode");
+    return hr;
+}
+
+HRESULT WH_THISCALL ProcCtx_ToggleInputMode_Hook(THIS_DECL_COMMA unsigned long modeFlag) {
+    g_activeProcessorContext.store(pThis, std::memory_order_release);
+    HRESULT hr = ProcCtx_ToggleInputMode_Original(THIS_PASS_COMMA modeFlag);
+    RefreshNativePunctuation(pThis);
     return hr;
 }
 
@@ -1553,6 +1740,22 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
         },
         {
             {
+                LR"(long __cdecl ImeSettingHelper::GetImeOutputCharset(unsigned long *))",
+            },
+            &ImeSettingHelper_GetImeOutputCharset,
+            static_cast<ImeSettingHelper_GetImeOutputCharset_t>(nullptr),
+            true,
+        },
+        {
+            {
+                LR"(long __cdecl ImeSettingHelper::SetImeOutputCharset(unsigned long))",
+            },
+            &ImeSettingHelper_SetImeOutputCharset_Original,
+            ImeSettingHelper_SetImeOutputCharset_Hook,
+            true,
+        },
+        {
+            {
                 LR"(public: long __cdecl ChxIME::CImeConfigMgr::OnUpdate(void))",
             },
             &ImeConfigMgr_OnUpdate_Original,
@@ -1567,6 +1770,33 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             ProcCtx_RefreshImeSettings_Hook,
             true,
         },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::SetConversionMode(unsigned long))",
+            },
+            &ProcCtx_SetConversionMode_Original,
+            ProcCtx_SetConversionMode_Hook,
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::ToggleInputMode(unsigned long))",
+            },
+            &ProcCtx_ToggleInputMode_Original,
+            ProcCtx_ToggleInputMode_Hook,
+            true,
+        },
+        {
+            {
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsChinesePunctuation(void)const)",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsChinesePunctuation(void)const )",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsChinesePunctuation(void) const)",
+                LR"(public: virtual long __cdecl ChxIME::ProcessorContext::IsChinesePunctuation(void) const )",
+            },
+            &ProcCtx_IsChinesePunctuation,
+            static_cast<ProcCtx_IsChinesePunctuation_t>(nullptr),
+            true,
+        },
     };
 
     bool ok = WindhawkUtils::HookSymbols(hInputService, hooks, ARRAYSIZE(hooks));
@@ -1574,8 +1804,9 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
         g_inputServiceHooked.store(true, std::memory_order_release);
     }
     RefreshNativeCandidateCount();
+    RefreshNativeOutputCharset();
 
-    Wh_Log(L"[Init] HookSymbols ok=%d | Key=%d/%d Edit=%d/%d/%d/%d Cand=%d/%d/%d/%d/%d/%d Cfg=%d/%d/%d(n=%u)",
+    Wh_Log(L"[Init] HookSymbols ok=%d | Key=%d/%d Edit=%d/%d/%d/%d Cand=%d/%d/%d/%d/%d/%d Cfg=%d/%d/%d/%d/%d/%d/%d/%d(n=%u,trad=%d)",
            ok ? 1 : 0,
            Host_OnKeyDown_Original != nullptr,
            Host_OnKeyUp_Original != nullptr,
@@ -1590,9 +1821,15 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
            CandItem_SetDisplayString != nullptr,
            CandList_AddItem != nullptr,
            ImeSettingHelper_GetCWCandidateCountSetting != nullptr,
+           ImeSettingHelper_GetImeOutputCharset != nullptr,
+           ImeSettingHelper_SetImeOutputCharset_Original != nullptr,
            ImeConfigMgr_OnUpdate_Original != nullptr,
            ProcCtx_RefreshImeSettings_Original != nullptr,
-           g_desiredPageSize.load(std::memory_order_relaxed));
+           ProcCtx_SetConversionMode_Original != nullptr,
+           ProcCtx_ToggleInputMode_Original != nullptr,
+           ProcCtx_IsChinesePunctuation != nullptr,
+           g_desiredPageSize.load(std::memory_order_relaxed),
+           g_desiredTraditional.load(std::memory_order_relaxed));
 
     ReleaseSRWLockExclusive(&g_initLock);
     return ok;

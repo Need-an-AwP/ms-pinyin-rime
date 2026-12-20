@@ -159,3 +159,18 @@ ms-pinyin-rime/
 2. 按需启用精选 Lua 过滤器（`reduce_english_filter` / `long_word_filter` / `pin_cand_filter`）与 OpenCC Emoji。
 3. 精简 Windhawk Settings：仅保留「重载/重新部署词库」（及 `rimeDir` 路径），移除其余多余设置项。
 4. （可选）待双 Mod 完全稳定后，按需提供一个拼装脚本或合并版单文件 Mod，方便一键安装分发。
+
+---
+
+## 五、逆向与符号排查经验（`InputService.dll`）
+
+本机已将 LLVM 工具链加入系统环境变量 `PATH`，可直接调用 `llvm-pdbutil` 与 `llvm-objdump`。配合 Windhawk 缓存的 `InputService.pdb`（`C:\ProgramData\Windhawk\Engine\Symbols\InputService.pdb\<GUID>\InputService.pdb`），排查 `InputService.dll` 符号、参数与虚表的标准流程如下：
+
+| 步骤 | 工具 | 用途与示例 |
+| --- | --- | --- |
+| 1. 查符号与 RVA | `llvm-pdbutil` | `llvm-pdbutil dump -publics "<pdb>" \| Select-String "<关键词>"` — 定位修饰符号名及段偏移（`0001:<dec>`，加上 `ImageBase 0x180000000 + .text VA 0x1000` 即虚拟地址） |
+| 2. 反汇编指令 | `llvm-objdump` | `llvm-objdump -d --start-address=<VA> --stop-address=<VA> "C:\Windows\System32\InputService.dll"` — 验证调用约定、参数顺序、结构体字段偏移与内部逻辑；`-h` / `-p` 可查看节头与 PE 信息 |
+| 3. 还原符号名 | PowerShell + `dbghelp.dll` | 调用 `UnDecorateSymbolNameW` 将 MSVC 修饰名还原为完整声明，直接用于 `WindhawkUtils::HookSymbols` |
+| 4. 解析虚表槽位 | Python (`struct.unpack_from`) | 根据 `??_7...` 符号地址直接读取 `InputService.dll` 的 `.rdata` 节，批量映射 COM 接口（如 `ICandidateUIHandler2`）的 vtable slot 对应的实现函数 |
+
+> **小提示**：符号名过滤时留意 PDB 可能存在多个 GUID 目录（随 Windows 更新变化），实际排查前应先确认 `C:\Windows\System32\InputService.dll` 对应的当前 PDB 版本。

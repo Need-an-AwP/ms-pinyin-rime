@@ -320,6 +320,13 @@ enum class ReqOp : uint32_t {
     SetPageSize = 6,
     Highlight = 7,
     LoadMore = 8,
+    SyncOptions = 9,
+};
+
+enum OptionBits : uint32_t {
+    kOptTraditional = 1u << 0,
+    kOptAsciiPunct = 1u << 1,
+    kOptFullShape = 1u << 2,
 };
 
 enum RespFlags : uint32_t {
@@ -423,6 +430,8 @@ std::atomic<bool> g_rimeReady{false};
 bool g_setupCalled = false;
 int g_desiredPageSize = 0;
 int g_appliedPageSize = 0;
+uint32_t g_syncedOptValidMask = 0;
+uint32_t g_syncedOptValueMask = 0;
 constexpr int kDefaultCandFetchLimit = 50;
 constexpr int kMaxCandFetchLimit = 300;
 int g_candFetchLimit = kDefaultCandFetchLimit;
@@ -523,6 +532,24 @@ bool PatchBuiltSchemaPageSize(const BridgeSettings& cfg, int pageSize) {
     return writeOk && bytesWritten == content.size();
 }
 
+void ApplySyncedOptionsLocked() {
+    if (!g_rimeApi || !g_sessionId || !g_rimeApi->set_option) {
+        return;
+    }
+    if (g_syncedOptValidMask & kOptTraditional) {
+        g_rimeApi->set_option(g_sessionId, "traditionalization",
+                              (g_syncedOptValueMask & kOptTraditional) ? 1 : 0);
+    }
+    if (g_syncedOptValidMask & kOptAsciiPunct) {
+        g_rimeApi->set_option(g_sessionId, "ascii_punct",
+                              (g_syncedOptValueMask & kOptAsciiPunct) ? 1 : 0);
+    }
+    if (g_syncedOptValidMask & kOptFullShape) {
+        g_rimeApi->set_option(g_sessionId, "full_shape",
+                              (g_syncedOptValueMask & kOptFullShape) ? 1 : 0);
+    }
+}
+
 bool RecreateSessionLocked(const BridgeSettings& cfg) {
     if (!g_rimeApi) {
         return false;
@@ -543,6 +570,7 @@ bool RecreateSessionLocked(const BridgeSettings& cfg) {
     if (g_rimeApi->set_option) {
         g_rimeApi->set_option(g_sessionId, "ascii_mode", 0);
     }
+    ApplySyncedOptionsLocked();
     return true;
 }
 
@@ -950,6 +978,24 @@ std::vector<uint8_t> HandleBridgeRequest(const BridgeRequest& req) {
                     }
                 }
                 break;
+
+            case ReqOp::SyncOptions: {
+                includeCandidates = false;
+                uint32_t validMask = req.arg1;
+                uint32_t valueMask = req.arg2;
+                g_syncedOptValidMask |= validMask;
+                g_syncedOptValueMask = (g_syncedOptValueMask & ~validMask) | (valueMask & validMask);
+                if (g_rimeApi && g_sessionId && g_rimeReady.load(std::memory_order_relaxed)) {
+                    ApplySyncedOptionsLocked();
+                    handled = true;
+                    Wh_Log(L"[Bridge][SyncOptions] valid=0x%X value=0x%X (trad=%d ascii_punct=%d full_shape=%d)",
+                           validMask, valueMask,
+                           (g_syncedOptValueMask & kOptTraditional) ? 1 : 0,
+                           (g_syncedOptValueMask & kOptAsciiPunct) ? 1 : 0,
+                           (g_syncedOptValueMask & kOptFullShape) ? 1 : 0);
+                }
+                break;
+            }
         }
     }
 
