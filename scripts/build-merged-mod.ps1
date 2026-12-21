@@ -99,13 +99,17 @@ foreach ($inc in @($frontendParts.Includes + $bridgeParts.Includes)) {
 $mergedHeader = @'
 // ==WindhawkMod==
 // @id              ms-pinyin-rime
-// @name            微软拼音 Rime 引擎替换 (MS Pinyin Rime)
-// @description     接管 Win11 微软拼音原生外壳与候选窗，在独立隔离进程中运行 librime（默认自动配置雾凇词库 rime-ice），完全复用微软拼音原生设置与状态
+// @name:zh-CN      微软拼音 Rime 引擎替换
+// @name            Microsoft Pinyin Rime Engine
+// @description:zh-CN 接管 Win11 微软拼音原生外壳与候选窗，在独立隔离进程中运行 librime（默认自动配置雾凇词库 rime-ice），完全复用微软拼音原生设置与状态
+// @description     Replace the Windows 11 Microsoft Pinyin engine with librime (rime-ice by default) while keeping the native UI, candidate window, and settings
 // @version         0.1.0
 // @author          Need-an-AwP
+// @github          https://github.com/Need-an-AwP
+// @homepage        https://github.com/Need-an-AwP/ms-pinyin-rime
 // @include         ctfmon.exe
 // @include         windhawk.exe
-// @compilerOptions -luser32 -lshell32 -ladvapi32 -lole32 -lwindowscodecs -lruntimeobject -lwindowsapp -luuid
+// @compilerOptions -luser32 -lshell32 -ladvapi32 -lole32 -lruntimeobject -lwindowsapp -luuid
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -122,45 +126,83 @@ $mergedHeader = @'
 - **零重复设置，100% 复用微软拼音原生状态**：
   - 中英文模式、中英标点（`Ctrl+.`）、全角/半角（`Shift+Space`）、简繁体、每页候选词数、翻页键（`-`/`=`、`,`/`.`、`[`/`]`）、以词定字键与密码框/安全模式保护全部实时跟随 Windows 原生微软拼音状态与设置。
 - **开箱即用 & 兼容自有 Rime 配置**：
-  - 首次启用时自动从官方上游源下载并部署运行时与词库到 Windhawk 分配的 Mod 专属目录（卸载 Mod 时自动清理，不污染 `Program Files` 与 `%APPDATA%`）：
-    - `https://github.com/rime/librime`（`1.18.0` 预编译 `rime.dll`）
-    - `https://github.com/iDvel/rime-ice`（雾凇全拼词库与 Lua 脚本）
-    - `https://github.com/BYVoid/OpenCC`（简繁转换字典 `s2t`）
+  - 首次启用时自动从官方上游源下载并部署运行时与词库到 Windhawk 分配的 Mod 专属目录（卸载 Mod 时自动清理，不污染 `Program Files` 与 `%APPDATA%`）。
   - 老用户可直接在设置中将 `userDataDir` 指向自己的 Rime 配置目录（如 `%APPDATA%\Rime` 或自建 `rime-ice` 目录）无缝复用原有词库与用户词频。
 
 ## 使用方法
 1. 安装并启用本 Mod 后，等待首次自动下载与部署完成（会弹出系统通知提示，期间键盘正常使用原生微软拼音）。
 2. 在任务管理器中结束一次 **`CTF 加载程序`（`ctfmon.exe`）**（或注销重新登录）完成前端注入，切换到微软拼音中文模式即可直接体验。
 3. 修改 Rime 配置或词库后，在 Windhawk 中**禁用再启用本 Mod** 即可自动增量部署生效（若配置存在语法或加载错误，会弹出系统错误通知）。
+
+---
+
+# Microsoft Pinyin Rime Engine (`ms-pinyin-rime`)
+
+Seamlessly replaces the underlying pinyin engine of Windows 11 Microsoft Pinyin with **librime** (using **rime-ice** by default) while keeping the native Windows 11 IME shell, candidate window, and system settings intact.
+
+## Key Features
+- **Dual-Process Isolation & Fail-Open Safety**:
+  - Injects only a thin frontend shell into `ctfmon.exe` (`InputService.dll`) to intercept keystrokes, drive TSF3 preedit/cursor/commit, and render candidates through the native candidate window.
+  - Runs `librime`, schema deployment, Lua scripts, and OpenCC inside an isolated `windhawk.exe -tool-mod` process communicating over a local Named Pipe (`\\.\pipe\ms-pinyin-rime`).
+  - Automatically falls back to native Microsoft Pinyin if the backend is deploying, crashes, or exceeds the timeout (default `150ms`) so the keyboard is never locked.
+- **100% Native Microsoft Pinyin Settings & State Reuse**:
+  - Chinese/English mode, punctuation mode (`Ctrl+.`), full/half-width (`Shift+Space`), Simplified/Traditional mode, candidates per page, paging keys (`-`/`=`, `,`/`.`, `[`/`]`), character selection from phrase keys, and password/secure field protection all follow Windows native Microsoft Pinyin state in real time.
+- **Out-of-the-Box & Existing Rime Config Compatible**:
+  - On first enable, automatically downloads and deploys runtime & dictionary files from official upstream repositories into Windhawk's mod data directory (cleaned up on mod uninstall):
+    - `https://github.com/rime/librime` (`1.18.0` prebuilt `rime.dll`)
+    - `https://github.com/iDvel/rime-ice` (rime-ice dictionary & Lua scripts)
+    - `https://github.com/BYVoid/OpenCC` (`s2t` conversion dictionaries)
+  - Existing Rime users can point `userDataDir` to their own Rime directory (e.g. `%APPDATA%\Rime`) to reuse their schemas and user dictionaries directly.
+
+## Usage
+1. Install and enable this mod, then wait for the initial download and deployment notification (native Microsoft Pinyin continues to work during setup).
+2. Restart **`CTF Loader` (`ctfmon.exe`)** once in Task Manager (or sign out and back in) to complete frontend injection, then switch to Microsoft Pinyin Chinese mode.
+3. After editing Rime configs or dictionaries, disable and re-enable this mod in Windhawk to trigger incremental redeployment.
 */
 // ==/WindhawkModReadme==
 
 // ==WindhawkModSettings==
 /*
 - enabled: true
-  $name: 启用 Rime 接管
-  $description: 关闭后立即直通原生微软拼音，无需重启 ctfmon.exe
+  $name:zh-CN: 启用 Rime 接管
+  $name: Enable Rime Takeover
+  $description:zh-CN: 关闭后立即直通原生微软拼音，无需重启 ctfmon.exe
+  $description: When disabled, passes through directly to native Microsoft Pinyin without restarting ctfmon.exe
 - userDataDir: ""
-  $name: Rime 用户数据目录 (留空使用内置雾凇词库)
-  $description: 留空自动使用 Mod 专属目录中的默认雾凇词库；老用户可直接填 %APPDATA%\Rime 或自己的 rime-ice 目录
+  $name:zh-CN: Rime 用户数据目录 (留空使用内置雾凇词库)
+  $name: Rime User Data Directory (leave empty for built-in rime-ice)
+  $description:zh-CN: 留空自动使用 Mod 专属目录中的默认雾凇词库；老用户可直接填 %APPDATA%\Rime 或自己的 rime-ice 目录
+  $description: Leave empty to use the built-in rime-ice dictionary in the mod data folder; existing users can point to %APPDATA%\Rime or a custom rime-ice folder
 - sharedDataDir: ""
-  $name: Rime 共享数据目录 (可选，留空同用户数据目录)
-  $description: 仅在使用小狼毫等 shared/user 分离目录时填写，单目录 rime-ice 保持留空即可
+  $name:zh-CN: Rime 共享数据目录 (可选，留空同用户数据目录)
+  $name: Rime Shared Data Directory (optional, defaults to user data dir)
+  $description:zh-CN: 仅在使用小狼毫等 shared/user 分离目录时填写，单目录 rime-ice 保持留空即可
+  $description: Only needed when using separate shared/user directories like Weasel; leave empty for single-directory rime-ice setups
 - schemaId: rime_ice
-  $name: 默认输入方案 ID
-  $description: 例如 rime_ice（雾凇全拼）
+  $name:zh-CN: 默认输入方案 ID
+  $name: Default Schema ID
+  $description:zh-CN: 例如 rime_ice（雾凇全拼）
+  $description: For example, rime_ice
 - autoUpdateRimeIce: false
-  $name: 启动时检查雾凇词库更新
-  $description: 仅使用默认内置词库时生效；后台按 commit 哈希校验并增量更新，保留用户词频与 custom_phrase.txt（仅记录日志，不弹窗）
+  $name:zh-CN: 启动时检查雾凇词库更新
+  $name: Check for rime-ice Updates on Startup
+  $description:zh-CN: 仅使用默认内置词库时生效；后台按 commit 哈希校验并增量更新，保留用户词频与 custom_phrase.txt（仅记录日志，不弹窗）
+  $description: Applies only to the built-in dictionary; checks commit hash in the background and updates incrementally while preserving user dictionaries and custom_phrase.txt
 - showComments: true
-  $name: 显示候选词附注 (Comment)
-  $description: 若 Rime 候选带 comment（如错音错字提示、反查注音），拼接显示在候选文本后
+  $name:zh-CN: 显示候选词附注 (Comment)
+  $name: Show Candidate Comments
+  $description:zh-CN: 若 Rime 候选带 comment（如错音错字提示、反查注音），拼接显示在候选文本后
+  $description: Append Rime candidate comments (such as pronunciation hints or reverse lookup annotations) after the candidate text
 - pipeTimeoutMs: 150
-  $name: 后端通信超时阈值 (毫秒)
-  $description: 超过该时间未收到后端响应时自动熔断并降级回原生微软拼音
+  $name:zh-CN: 后端通信超时阈值 (毫秒)
+  $name: Backend Pipe Timeout (ms)
+  $description:zh-CN: 超过该时间未收到后端响应时自动熔断并降级回原生微软拼音
+  $description: Automatically falls back to native Microsoft Pinyin if the backend does not respond within this timeout
 - logVerbose: false
-  $name: 记录详细调试日志
-  $description: 调试用，日常使用建议关闭
+  $name:zh-CN: 记录详细调试日志
+  $name: Verbose Debug Logging
+  $description:zh-CN: 调试用，日常使用建议关闭
+  $description: For debugging only; recommended to keep disabled for daily use
 */
 // ==/WindhawkModSettings==
 '@
@@ -193,6 +235,18 @@ bool IsCurrentProcessName(const wchar_t* expectedExe) {
 }
 
 }  // namespace
+
+BOOL WhTool_ModInit() {
+    return BridgeMod::WhTool_ModInit();
+}
+
+void WhTool_ModSettingsChanged() {
+    BridgeMod::WhTool_ModSettingsChanged();
+}
+
+void WhTool_ModUninit() {
+    BridgeMod::WhTool_ModUninit();
+}
 
 BOOL Wh_ModInit() {
     if (IsCurrentProcessName(L"ctfmon.exe")) {
@@ -249,7 +303,7 @@ foreach ($inc in $includeOrder) {
 [void]$sb.AppendLine()
 [void]$sb.AppendLine("}  // namespace FrontendMod")
 [void]$sb.AppendLine()
-[void]$sb.AppendLine("#undef WH_THISCALL")
+[void]$sb.AppendLine("#undef IME_THISCALL")
 [void]$sb.AppendLine("#undef THIS_DECL")
 [void]$sb.AppendLine("#undef THIS_DECL_COMMA")
 [void]$sb.AppendLine("#undef THIS_PASS")

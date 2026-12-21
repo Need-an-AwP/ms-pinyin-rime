@@ -5,7 +5,7 @@
 // @version         0.1.0
 // @author          You
 // @include         windhawk.exe
-// @compilerOptions -luser32 -lshell32 -ladvapi32 -lole32 -lwindowscodecs -lruntimeobject -lwindowsapp -luuid
+// @compilerOptions -luser32 -lshell32 -ladvapi32 -lole32 -lruntimeobject -lwindowsapp -luuid
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -50,8 +50,6 @@
 #include <objbase.h>
 #include <sddl.h>
 #include <shellapi.h>
-#include <shlobj.h>
-#include <wincodec.h>
 
 #include <winrt/base.h>
 #include <winrt/Windows.Data.Xml.Dom.h>
@@ -650,13 +648,9 @@ std::wstring ReadFirstErrorLineFromOffset(const std::wstring& path, uint64_t off
     return w;
 }
 
-constexpr wchar_t kToastAumid[] = L"Windhawk.MsPinyinRime";
-constexpr wchar_t kToastDisplayName[] = L"ms-pinyin-rime";
-constexpr wchar_t kAumidParentKey[] = L"Software\\Classes\\AppUserModelId";
+constexpr wchar_t kToastAumid[] = L"RamenSoftware.Windhawk";
 
 SRWLOCK g_toastLock = SRWLOCK_INIT;
-bool g_toastAumidRegistered = false;
-bool g_createdAumidParent = false;
 
 std::wstring XmlEscape(const std::wstring& text) {
     std::wstring out;
@@ -674,147 +668,6 @@ std::wstring XmlEscape(const std::wstring& text) {
     return out;
 }
 
-// Saves the host executable's (windhawk.exe) icon as a PNG in mod storage.
-// WpnUserService only displays image files for AppUserModelId\IconUri, not icons inside EXEs.
-bool WriteToastIconPng(std::wstring& path) {
-    WCHAR storage[MAX_PATH] = {};
-    WCHAR exePath[MAX_PATH] = {};
-    DWORD exeLen = GetModuleFileNameW(nullptr, exePath, ARRAYSIZE(exePath));
-    if (!Wh_GetModStoragePath(storage, ARRAYSIZE(storage)) || exeLen == 0 ||
-        exeLen >= ARRAYSIZE(exePath)) {
-        return false;
-    }
-    int dirResult = SHCreateDirectoryExW(nullptr, storage, nullptr);
-    if (dirResult != ERROR_SUCCESS && dirResult != ERROR_ALREADY_EXISTS) {
-        return false;
-    }
-    path = std::wstring(storage) + L"\\toast-icon.png";
-
-    HICON icon = nullptr;
-    if (FAILED(SHDefExtractIconW(exePath, 0, 0, &icon, nullptr, 64)) || !icon) {
-        return false;
-    }
-
-    IWICImagingFactory* factory = nullptr;
-    IWICBitmap* bitmap = nullptr;
-    IWICStream* stream = nullptr;
-    IWICBitmapEncoder* encoder = nullptr;
-    IWICBitmapFrameEncode* frame = nullptr;
-
-    bool ok =
-        SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
-                                   CLSCTX_INPROC_SERVER,
-                                   IID_PPV_ARGS(&factory))) &&
-        SUCCEEDED(factory->CreateBitmapFromHICON(icon, &bitmap)) &&
-        SUCCEEDED(factory->CreateStream(&stream)) &&
-        SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
-        SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
-        SUCCEEDED(encoder->Initialize(stream, WICBitmapEncoderNoCache)) &&
-        SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) &&
-        SUCCEEDED(frame->Initialize(nullptr)) &&
-        SUCCEEDED(frame->WriteSource(bitmap, nullptr)) &&
-        SUCCEEDED(frame->Commit()) &&
-        SUCCEEDED(encoder->Commit());
-
-    if (frame) frame->Release();
-    if (encoder) encoder->Release();
-    if (stream) stream->Release();
-    if (bitmap) bitmap->Release();
-    if (factory) factory->Release();
-    DestroyIcon(icon);
-    return ok;
-}
-
-bool EnsureToastAumidRegisteredLocked() {
-    if (g_toastAumidRegistered) {
-        return true;
-    }
-
-    std::wstring iconPath;
-    if (!WriteToastIconPng(iconPath)) {
-        Wh_Log(L"[Toast] Failed to export Windhawk icon PNG; falling back to default icon");
-        iconPath.clear();
-    }
-
-    HKEY parent = nullptr;
-    DWORD parentDisposition = 0;
-    LSTATUS status = RegCreateKeyExW(
-        HKEY_CURRENT_USER, kAumidParentKey, 0, nullptr, REG_OPTION_NON_VOLATILE,
-        KEY_CREATE_SUB_KEY | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | DELETE,
-        nullptr, &parent, &parentDisposition);
-    if (status != ERROR_SUCCESS) {
-        Wh_Log(L"[Toast] Failed to open AUMID parent key (%ld)", status);
-        return false;
-    }
-    if (parentDisposition == REG_CREATED_NEW_KEY) {
-        g_createdAumidParent = true;
-    }
-
-    // Delete any stale entry first so REG_OPTION_VOLATILE takes effect cleanly.
-    RegDeleteTreeW(parent, kToastAumid);
-    HKEY key = nullptr;
-    DWORD disposition = 0;
-    status = RegCreateKeyExW(parent, kToastAumid, 0, nullptr,
-                             REG_OPTION_VOLATILE, KEY_SET_VALUE, nullptr, &key,
-                             &disposition);
-    if (status == ERROR_SUCCESS) {
-        const struct {
-            const wchar_t* name;
-            const wchar_t* value;
-        } values[] = {
-            {L"DisplayName", kToastDisplayName},
-            {L"IconUri", iconPath.c_str()},
-        };
-        for (const auto& entry : values) {
-            if (!*entry.value) {
-                continue;
-            }
-            status = RegSetValueExW(
-                key, entry.name, 0, REG_SZ,
-                reinterpret_cast<const BYTE*>(entry.value),
-                static_cast<DWORD>((wcslen(entry.value) + 1) * sizeof(wchar_t)));
-            if (status != ERROR_SUCCESS) {
-                break;
-            }
-        }
-        RegCloseKey(key);
-        if (status != ERROR_SUCCESS) {
-            RegDeleteTreeW(parent, kToastAumid);
-        }
-    }
-    RegCloseKey(parent);
-
-    if (status != ERROR_SUCCESS) {
-        Wh_Log(L"[Toast] AUMID registration failed (%ld)", status);
-        return false;
-    }
-    g_toastAumidRegistered = true;
-    Wh_Log(L"[Toast] Registered AUMID='%s' DisplayName='%s' IconUri='%s'",
-           kToastAumid, kToastDisplayName, iconPath.c_str());
-    return true;
-}
-
-void RemoveToastAumidRegistration() {
-    AcquireSRWLockExclusive(&g_toastLock);
-    HKEY parent = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kAumidParentKey, 0,
-                      DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE,
-                      &parent) == ERROR_SUCCESS) {
-        RegDeleteTreeW(parent, kToastAumid);
-        RegCloseKey(parent);
-    }
-    if (g_createdAumidParent) {
-        RegDeleteKeyW(HKEY_CURRENT_USER, kAumidParentKey);
-        g_createdAumidParent = false;
-    }
-    std::wstring notifSettingsKey =
-        std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\") +
-        kToastAumid;
-    RegDeleteTreeW(HKEY_CURRENT_USER, notifSettingsKey.c_str());
-    g_toastAumidRegistered = false;
-    ReleaseSRWLockExclusive(&g_toastLock);
-}
-
 DWORD WINAPI ToastThreadProc(LPVOID param) {
     ToastPayload* payload = reinterpret_cast<ToastPayload*>(param);
     if (!payload) {
@@ -827,22 +680,20 @@ DWORD WINAPI ToastThreadProc(LPVOID param) {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         aptInited = true;
 
-        if (EnsureToastAumidRegisteredLocked()) {
-            std::wstring xml =
-                L"<toast><visual><binding template=\"ToastGeneric\"><text>" +
-                XmlEscape(payload->title) + L"</text><text>" +
-                XmlEscape(payload->body) + L"</text></binding></visual></toast>";
+        std::wstring xml =
+            L"<toast><visual><binding template=\"ToastGeneric\"><text>" +
+            XmlEscape(payload->title) + L"</text><text>" +
+            XmlEscape(payload->body) + L"</text></binding></visual></toast>";
 
-            winrt::Windows::Data::Xml::Dom::XmlDocument doc;
-            doc.LoadXml(xml);
-            winrt::Windows::UI::Notifications::ToastNotification toast(doc);
-            winrt::Windows::UI::Notifications::ToastNotificationManager::CreateToastNotifier(
-                kToastAumid)
-                .Show(toast);
+        winrt::Windows::Data::Xml::Dom::XmlDocument doc;
+        doc.LoadXml(xml);
+        winrt::Windows::UI::Notifications::ToastNotification toast(doc);
+        winrt::Windows::UI::Notifications::ToastNotificationManager::CreateToastNotifier(
+            kToastAumid)
+            .Show(toast);
 
-            Wh_Log(L"[Toast] Shown via WinRT AUMID='%s' isError=%d title='%s'",
-                   kToastAumid, payload->isError ? 1 : 0, payload->title.c_str());
-        }
+        Wh_Log(L"[Toast] Shown via WinRT AUMID='%s' isError=%d title='%s'",
+               kToastAumid, payload->isError ? 1 : 0, payload->title.c_str());
     } catch (const winrt::hresult_error& ex) {
         Wh_Log(L"[Toast] WinRT error 0x%08lx: %s (title='%s')",
                static_cast<unsigned long>(ex.code().value),
@@ -2216,7 +2067,6 @@ void WhTool_ModUninit() {
         CloseHandle(g_stopEvent);
         g_stopEvent = nullptr;
     }
-    RemoveToastAumidRegistration();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

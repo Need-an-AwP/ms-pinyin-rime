@@ -55,13 +55,13 @@
 namespace {
 
 #ifdef _WIN64
-#define WH_THISCALL __cdecl
+#define IME_THISCALL __cdecl
 #define THIS_DECL void* pThis
 #define THIS_DECL_COMMA void* pThis,
 #define THIS_PASS pThis
 #define THIS_PASS_COMMA pThis,
 #else
-#define WH_THISCALL __fastcall
+#define IME_THISCALL __fastcall
 #define THIS_DECL void* pThis, void*
 #define THIS_DECL_COMMA void* pThis, void*,
 #define THIS_PASS pThis, nullptr
@@ -655,56 +655,56 @@ bool SendBridgeRequest(ReqOp op, uint32_t arg1, uint32_t arg2, uint32_t arg3, Pa
 using CandItem_Create_t = HRESULT(__cdecl*)(void** ppItem);
 CandItem_Create_t CandItem_Create = nullptr;
 
-using CandItem_SetDisplayString_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA const wchar_t* pszText);
+using CandItem_SetDisplayString_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA const wchar_t* pszText);
 CandItem_SetDisplayString_t CandItem_SetDisplayString = nullptr;
 
 using CandList_Create_t = HRESULT(__cdecl*)(void** ppList);
 CandList_Create_t CandList_Create = nullptr;
 
-using CandList_AddItem_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pItem);
+using CandList_AddItem_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA void* pItem);
 CandList_AddItem_t CandList_AddItem = nullptr;
 
-using CandList_SetCountPerPage_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned int countPerPage);
+using CandList_SetCountPerPage_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA unsigned int countPerPage);
 CandList_SetCountPerPage_t CandList_SetCountPerPage = nullptr;
 
-using EditBuf_StartComposition_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+using EditBuf_StartComposition_t = HRESULT(IME_THISCALL*)(THIS_DECL);
 EditBuf_StartComposition_t EditBuf_StartComposition_Original = nullptr;
 
-using EditBuf_CompleteComposition_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA int options);
+using EditBuf_CompleteComposition_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA int options);
 EditBuf_CompleteComposition_t EditBuf_CompleteComposition_Original = nullptr;
 
-using EditBuf_UpdateText_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA const void* pPreedit, const void* pComposing);
+using EditBuf_UpdateText_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA const void* pPreedit, const void* pComposing);
 EditBuf_UpdateText_t EditBuf_UpdateText_Original = nullptr;
 
-using CandClient_Initialize_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pWinClient);
+using CandClient_Initialize_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA void* pWinClient);
 CandClient_Initialize_t CandClient_Initialize_Original = nullptr;
 
-using CandClient_Uninitialize_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+using CandClient_Uninitialize_t = HRESULT(IME_THISCALL*)(THIS_DECL);
 CandClient_Uninitialize_t CandClient_Uninitialize_Original = nullptr;
 
 using CandClient_SubmitCandidateList_t =
-    HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pCandList, unsigned int listType, void* pHandler);
+    HRESULT(IME_THISCALL*)(THIS_DECL_COMMA void* pCandList, unsigned int listType, void* pHandler);
 CandClient_SubmitCandidateList_t CandClient_SubmitCandidateList_Original = nullptr;
 
-using CandClient_Hide_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned int listType);
+using CandClient_Hide_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA unsigned int listType);
 CandClient_Hide_t CandClient_Hide_Original = nullptr;
 
-using CandClient_HideAll_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+using CandClient_HideAll_t = HRESULT(IME_THISCALL*)(THIS_DECL);
 CandClient_HideAll_t CandClient_HideAll_Original = nullptr;
 
-using Host_OnKeyDown_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs);
+using Host_OnKeyDown_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs);
 Host_OnKeyDown_t Host_OnKeyDown_Original = nullptr;
 
-using Host_OnKeyUp_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs);
+using Host_OnKeyUp_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs);
 Host_OnKeyUp_t Host_OnKeyUp_Original = nullptr;
 
-using Host_OnFocusRemoved_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pContext, void* pArgs);
+using Host_OnFocusRemoved_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA void* pContext, void* pArgs);
 Host_OnFocusRemoved_t Host_OnFocusRemoved_Original = nullptr;
 
-using EditBuf_SetEditBuffer_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pEditBuf);
+using EditBuf_SetEditBuffer_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA void* pEditBuf);
 EditBuf_SetEditBuffer_t EditBuf_SetEditBuffer_Original = nullptr;
 
-using EditBuf_RefreshComposition_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA void* pPool);
+using EditBuf_RefreshComposition_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA void* pPool);
 EditBuf_RefreshComposition_t EditBuf_RefreshComposition_Original = nullptr;
 
 using ImeSettingHelper_GetCWCandidateCountSetting_t = HRESULT(__cdecl*)(unsigned long* pCount);
@@ -724,22 +724,22 @@ ImeSettingHelper_GetImeOutputCharset_t ImeSettingHelper_GetImeOutputCharset = nu
 using ImeSettingHelper_SetImeOutputCharset_t = HRESULT(__cdecl*)(unsigned long charset);
 ImeSettingHelper_SetImeOutputCharset_t ImeSettingHelper_SetImeOutputCharset_Original = nullptr;
 
-using ImeConfigMgr_OnUpdate_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+using ImeConfigMgr_OnUpdate_t = HRESULT(IME_THISCALL*)(THIS_DECL);
 ImeConfigMgr_OnUpdate_t ImeConfigMgr_OnUpdate_Original = nullptr;
 
-using ProcCtx_RefreshImeSettings_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+using ProcCtx_RefreshImeSettings_t = HRESULT(IME_THISCALL*)(THIS_DECL);
 ProcCtx_RefreshImeSettings_t ProcCtx_RefreshImeSettings_Original = nullptr;
 
-using ProcCtx_SetConversionMode_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned long mode);
+using ProcCtx_SetConversionMode_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA unsigned long mode);
 ProcCtx_SetConversionMode_t ProcCtx_SetConversionMode_Original = nullptr;
 
-using ProcCtx_ToggleInputMode_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA unsigned long modeFlag);
+using ProcCtx_ToggleInputMode_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA unsigned long modeFlag);
 ProcCtx_ToggleInputMode_t ProcCtx_ToggleInputMode_Original = nullptr;
 
-using ProcCtx_SetFocus_t = HRESULT(WH_THISCALL*)(THIS_DECL_COMMA bool hasFocus, void* pEditBufClient);
+using ProcCtx_SetFocus_t = HRESULT(IME_THISCALL*)(THIS_DECL_COMMA bool hasFocus, void* pEditBufClient);
 ProcCtx_SetFocus_t ProcCtx_SetFocus_Original = nullptr;
 
-using ProcCtx_BoolQuery_t = HRESULT(WH_THISCALL*)(THIS_DECL);
+using ProcCtx_BoolQuery_t = HRESULT(IME_THISCALL*)(THIS_DECL);
 ProcCtx_BoolQuery_t ProcCtx_IsChinesePunctuation = nullptr;
 ProcCtx_BoolQuery_t ProcCtx_IsFullShape = nullptr;
 ProcCtx_BoolQuery_t ProcCtx_IsEnglishMode = nullptr;
@@ -1482,7 +1482,7 @@ uint32_t MapVkToKeysym(const CoreKeyInfo& key, bool shiftDown) {
 // Hooks
 // =============================================================================
 
-HRESULT WH_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs) {
+HRESULT IME_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs) {
     if (!g_settings.enabled.load(std::memory_order_relaxed)) {
         return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
     }
@@ -1588,7 +1588,7 @@ HRESULT WH_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* pK
     return S_OK;
 }
 
-HRESULT WH_THISCALL Host_OnKeyUp_Hook(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs) {
+HRESULT IME_THISCALL Host_OnKeyUp_Hook(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs) {
     if (!g_settings.enabled.load(std::memory_order_relaxed)) {
         return Host_OnKeyUp_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
     }
@@ -1610,7 +1610,7 @@ HRESULT WH_THISCALL Host_OnKeyUp_Hook(THIS_DECL_COMMA void* pContext, void* pKey
     return Host_OnKeyUp_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
 }
 
-HRESULT WH_THISCALL Host_OnFocusRemoved_Hook(THIS_DECL_COMMA void* pContext, void* pArgs) {
+HRESULT IME_THISCALL Host_OnFocusRemoved_Hook(THIS_DECL_COMMA void* pContext, void* pArgs) {
     bool wasComposing = g_isComposing.exchange(false, std::memory_order_acq_rel);
     AcquireSRWLockExclusive(&g_stateLock);
     ZeroMemory(g_swallowedVks, sizeof(g_swallowedVks));
@@ -1627,28 +1627,28 @@ HRESULT WH_THISCALL Host_OnFocusRemoved_Hook(THIS_DECL_COMMA void* pContext, voi
     return Host_OnFocusRemoved_Original(THIS_PASS_COMMA pContext, pArgs);
 }
 
-HRESULT WH_THISCALL EditBuf_SetEditBuffer_Hook(THIS_DECL_COMMA void* pEditBuf) {
+HRESULT IME_THISCALL EditBuf_SetEditBuffer_Hook(THIS_DECL_COMMA void* pEditBuf) {
     g_activeEditBufferClient.store(pEditBuf ? pThis : nullptr, std::memory_order_release);
     return EditBuf_SetEditBuffer_Original(THIS_PASS_COMMA pEditBuf);
 }
 
-HRESULT WH_THISCALL EditBuf_RefreshComposition_Hook(THIS_DECL_COMMA void* pPool) {
+HRESULT IME_THISCALL EditBuf_RefreshComposition_Hook(THIS_DECL_COMMA void* pPool) {
     g_activeEditBufferClient.store(pThis, std::memory_order_release);
     return EditBuf_RefreshComposition_Original(THIS_PASS_COMMA pPool);
 }
 
-HRESULT WH_THISCALL CandClient_Initialize_Hook(THIS_DECL_COMMA void* pWinClient) {
+HRESULT IME_THISCALL CandClient_Initialize_Hook(THIS_DECL_COMMA void* pWinClient) {
     g_activeCandidateClient.store(pThis, std::memory_order_release);
     return CandClient_Initialize_Original(THIS_PASS_COMMA pWinClient);
 }
 
-HRESULT WH_THISCALL CandClient_Uninitialize_Hook(THIS_DECL) {
+HRESULT IME_THISCALL CandClient_Uninitialize_Hook(THIS_DECL) {
     void* expected = pThis;
     g_activeCandidateClient.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
     return CandClient_Uninitialize_Original(THIS_PASS);
 }
 
-HRESULT WH_THISCALL CandClient_SubmitCandidateList_Hook(
+HRESULT IME_THISCALL CandClient_SubmitCandidateList_Hook(
     THIS_DECL_COMMA void* pCandList,
     unsigned int listType,
     void* pHandler) {
@@ -1656,14 +1656,14 @@ HRESULT WH_THISCALL CandClient_SubmitCandidateList_Hook(
     return CandClient_SubmitCandidateList_Original(THIS_PASS_COMMA pCandList, listType, pHandler);
 }
 
-HRESULT WH_THISCALL CandClient_Hide_Hook(THIS_DECL_COMMA unsigned int listType) {
+HRESULT IME_THISCALL CandClient_Hide_Hook(THIS_DECL_COMMA unsigned int listType) {
     if (!g_activeCandidateClient.load(std::memory_order_acquire)) {
         g_activeCandidateClient.store(pThis, std::memory_order_release);
     }
     return CandClient_Hide_Original(THIS_PASS_COMMA listType);
 }
 
-HRESULT WH_THISCALL CandClient_HideAll_Hook(THIS_DECL) {
+HRESULT IME_THISCALL CandClient_HideAll_Hook(THIS_DECL) {
     if (!g_activeCandidateClient.load(std::memory_order_acquire)) {
         g_activeCandidateClient.store(pThis, std::memory_order_release);
     }
@@ -1684,7 +1684,7 @@ HRESULT __cdecl ImeSettingHelper_SetImeOutputCharset_Hook(unsigned long charset)
     return hr;
 }
 
-HRESULT WH_THISCALL ImeConfigMgr_OnUpdate_Hook(THIS_DECL) {
+HRESULT IME_THISCALL ImeConfigMgr_OnUpdate_Hook(THIS_DECL) {
     HRESULT hr = ImeConfigMgr_OnUpdate_Original(THIS_PASS);
     RefreshNativeCandidateCount();
     RefreshNativePagingAndPhraseKeys();
@@ -1692,7 +1692,7 @@ HRESULT WH_THISCALL ImeConfigMgr_OnUpdate_Hook(THIS_DECL) {
     return hr;
 }
 
-HRESULT WH_THISCALL ProcCtx_RefreshImeSettings_Hook(THIS_DECL) {
+HRESULT IME_THISCALL ProcCtx_RefreshImeSettings_Hook(THIS_DECL) {
     g_activeProcessorContext.store(pThis, std::memory_order_release);
     HRESULT hr = ProcCtx_RefreshImeSettings_Original(THIS_PASS);
     RefreshNativeCandidateCount();
@@ -1704,7 +1704,7 @@ HRESULT WH_THISCALL ProcCtx_RefreshImeSettings_Hook(THIS_DECL) {
     return hr;
 }
 
-HRESULT WH_THISCALL ProcCtx_SetConversionMode_Hook(THIS_DECL_COMMA unsigned long mode) {
+HRESULT IME_THISCALL ProcCtx_SetConversionMode_Hook(THIS_DECL_COMMA unsigned long mode) {
     g_activeProcessorContext.store(pThis, std::memory_order_release);
     HRESULT hr = ProcCtx_SetConversionMode_Original(THIS_PASS_COMMA mode);
     // Bit 0 (0x01, IME_CMODE_NATIVE) = Chinese mode; Bit 3 (0x08, IME_CMODE_FULLSHAPE) = FullShape;
@@ -1716,7 +1716,7 @@ HRESULT WH_THISCALL ProcCtx_SetConversionMode_Hook(THIS_DECL_COMMA unsigned long
     return hr;
 }
 
-HRESULT WH_THISCALL ProcCtx_ToggleInputMode_Hook(THIS_DECL_COMMA unsigned long modeFlag) {
+HRESULT IME_THISCALL ProcCtx_ToggleInputMode_Hook(THIS_DECL_COMMA unsigned long modeFlag) {
     g_activeProcessorContext.store(pThis, std::memory_order_release);
     HRESULT hr = ProcCtx_ToggleInputMode_Original(THIS_PASS_COMMA modeFlag);
     RefreshNativeEnglishMode(pThis, L"ToggleInputMode");
@@ -1725,7 +1725,7 @@ HRESULT WH_THISCALL ProcCtx_ToggleInputMode_Hook(THIS_DECL_COMMA unsigned long m
     return hr;
 }
 
-HRESULT WH_THISCALL ProcCtx_SetFocus_Hook(THIS_DECL_COMMA bool hasFocus, void* pEditBufClient) {
+HRESULT IME_THISCALL ProcCtx_SetFocus_Hook(THIS_DECL_COMMA bool hasFocus, void* pEditBufClient) {
     g_activeProcessorContext.store(pThis, std::memory_order_release);
     HRESULT hr = ProcCtx_SetFocus_Original(THIS_PASS_COMMA hasFocus, pEditBufClient);
     if (hasFocus) {
@@ -1751,7 +1751,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
         return false;
     }
 
-    WindhawkUtils::SYMBOL_HOOK hooks[] = {
+    WindhawkUtils::SYMBOL_HOOK inputServiceDllHooks[] = {
         {
             {
                 LR"(private: long __cdecl ChxIME::InputMethodHostTSF3::OnKeyDown(struct Windows::UI::Text::Core::ICoreTextInputMethodContext *,struct Windows::UI::Text::Core::ICoreTextKeyEventArgs *))",
@@ -2035,7 +2035,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
         },
     };
 
-    bool ok = WindhawkUtils::HookSymbols(hInputService, hooks, ARRAYSIZE(hooks));
+    bool ok = WindhawkUtils::HookSymbols(hInputService, inputServiceDllHooks, ARRAYSIZE(inputServiceDllHooks));
     if (ok) {
         g_inputServiceHooked.store(true, std::memory_order_release);
     }
