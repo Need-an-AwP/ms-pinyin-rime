@@ -196,6 +196,8 @@ SRWLOCK g_initLock = SRWLOCK_INIT;
 std::atomic<bool> g_inputServiceHooked{false};
 std::atomic<void*> g_activeEditBufferClient{nullptr};
 std::atomic<void*> g_activeCandidateClient{nullptr};
+SRWLOCK g_nativeHandlerLock = SRWLOCK_INIT;
+void* g_nativeCandHandler = nullptr;
 
 SRWLOCK g_stateLock = SRWLOCK_INIT;
 std::atomic<bool> g_isComposing{false};
@@ -259,6 +261,18 @@ const wchar_t* GetFileNamePart(const wchar_t* path) {
     const wchar_t* fslash = wcsrchr(path, L'/');
     const wchar_t* sep = (slash > fslash) ? slash : fslash;
     return sep ? (sep + 1) : path;
+}
+
+inline ULONG ComAddRef(void* pObj) {
+    if (!pObj) {
+        return 0;
+    }
+    void** vtbl = *reinterpret_cast<void***>(pObj);
+    if (!vtbl || !vtbl[1]) {
+        return 0;
+    }
+    using AddRef_t = ULONG(WINAPI*)(void*);
+    return reinterpret_cast<AddRef_t>(vtbl[1])(pObj);
 }
 
 inline ULONG ComRelease(void* pObj) {
@@ -534,6 +548,8 @@ bool PipeReadExactTimedLocked(void* dst, DWORD len, DWORD timeoutMs) {
                 DWORD wr = WaitForSingleObject(g_hPipeIoEvent, rem);
                 if (wr != WAIT_OBJECT_0) {
                     CancelIoEx(g_hPipe, &ov);
+                    DWORD cancelled = 0;
+                    GetOverlappedResult(g_hPipe, &ov, &cancelled, TRUE);
                     return false;
                 }
                 if (!GetOverlappedResult(g_hPipe, &ov, &got, FALSE)) {
@@ -574,6 +590,8 @@ bool PipeWriteExactTimedLocked(const void* src, DWORD len, DWORD timeoutMs) {
                 DWORD wr = WaitForSingleObject(g_hPipeIoEvent, rem);
                 if (wr != WAIT_OBJECT_0) {
                     CancelIoEx(g_hPipe, &ov);
+                    DWORD cancelled = 0;
+                    GetOverlappedResult(g_hPipe, &ov, &cancelled, TRUE);
                     return false;
                 }
                 if (!GetOverlappedResult(g_hPipe, &ov, &written, FALSE)) {
@@ -1380,6 +1398,11 @@ void ShowRimeCandidates(const ParsedResponse& resp) {
     g_lastHighlightedIndex.store(static_cast<int32_t>(highlightIdx), std::memory_order_release);
     g_lastCandListExhausted.store(resp.isLastPage, std::memory_order_release);
 
+    if (!g_settings.enabled.load(std::memory_order_acquire)) {
+        ComRelease(pList);
+        return;
+    }
+
     g_isSubmittingCandList.store(true, std::memory_order_release);
     CandClient_SubmitCandidateList_Original(
 #ifdef _WIN64
@@ -1732,6 +1755,19 @@ HRESULT IME_THISCALL CandClient_SubmitCandidateList_Hook(
     unsigned int listType,
     void* pHandler) {
     g_activeCandidateClient.store(pThis, std::memory_order_release);
+    if (pHandler && pHandler != &g_dummyCandHandler) {
+        void* oldHandler = nullptr;
+        AcquireSRWLockExclusive(&g_nativeHandlerLock);
+        if (pHandler != g_nativeCandHandler) {
+            ComAddRef(pHandler);
+            oldHandler = g_nativeCandHandler;
+            g_nativeCandHandler = pHandler;
+        }
+        ReleaseSRWLockExclusive(&g_nativeHandlerLock);
+        if (oldHandler) {
+            ComRelease(oldHandler);
+        }
+    }
     return CandClient_SubmitCandidateList_Original(THIS_PASS_COMMA pCandList, listType, pHandler);
 }
 
@@ -2224,16 +2260,37 @@ void Wh_ModBeforeUninit() {
         CancelCompositionViaEditBuffer(pEditBuf);
     }
 
+    void* pNativeHandler = nullptr;
+    AcquireSRWLockExclusive(&g_nativeHandlerLock);
+    pNativeHandler = g_nativeCandHandler;
+    g_nativeCandHandler = nullptr;
+    ReleaseSRWLockExclusive(&g_nativeHandlerLock);
+
     void* pCandClient = g_activeCandidateClient.exchange(nullptr, std::memory_order_acq_rel);
     if (pCandClient) {
         g_lastSubmittedCandCount.store(0, std::memory_order_release);
         g_lastHighlightedIndex.store(-1, std::memory_order_release);
         g_lastCandListExhausted.store(true, std::memory_order_release);
+
+        // Replace any cached &g_dummyCandHandler inside CandidateClient with MS Pinyin's
+        // native handler (or null) before unloading the mod DLL.
+        if (CandClient_SubmitCandidateList_Original && CandList_Create) {
+            void* pEmptyList = nullptr;
+            if (SUCCEEDED(CandList_Create(&pEmptyList)) && pEmptyList) {
+                CandClient_SubmitCandidateList_Original(pCandClient, pEmptyList, 0, pNativeHandler);
+                ComRelease(pEmptyList);
+            }
+        }
+
         if (CandClient_HideAll_Original) {
             CandClient_HideAll_Original(pCandClient);
         } else if (CandClient_Hide_Original) {
             CandClient_Hide_Original(pCandClient, 0);
         }
+    }
+
+    if (pNativeHandler) {
+        ComRelease(pNativeHandler);
     }
 
     if (wasComposing) {
@@ -2245,6 +2302,14 @@ void Wh_ModBeforeUninit() {
 
 void Wh_ModUninit() {
     Wh_Log(L"Uninit ms-pinyin-rime frontend in ctfmon.exe (PID=%lu)", GetCurrentProcessId());
+    void* leftoverHandler = nullptr;
+    AcquireSRWLockExclusive(&g_nativeHandlerLock);
+    leftoverHandler = g_nativeCandHandler;
+    g_nativeCandHandler = nullptr;
+    ReleaseSRWLockExclusive(&g_nativeHandlerLock);
+    if (leftoverHandler) {
+        ComRelease(leftoverHandler);
+    }
     AcquireSRWLockExclusive(&g_pipeLock);
     ClosePipeLocked(false);
     if (g_hPipeIoEvent) {

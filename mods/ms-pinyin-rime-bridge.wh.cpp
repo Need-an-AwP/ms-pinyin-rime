@@ -505,11 +505,14 @@ std::wstring GetCurrentUserSidString() {
     return result;
 }
 
-bool ComputeFileSha256Hex(const std::wstring& path, std::string& outHexLower) {
+bool ComputeFileHandleSha256Hex(HANDLE hFile, std::string& outHexLower) {
     outHexLower.clear();
-    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
-                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    LARGE_INTEGER zero{};
+    if (!SetFilePointerEx(hFile, zero, nullptr, FILE_BEGIN)) {
         return false;
     }
 
@@ -562,8 +565,38 @@ bool ComputeFileSha256Hex(const std::wstring& path, std::string& outHexLower) {
         BCryptCloseAlgorithmProvider(hAlg, 0);
     }
 
+    return ok;
+}
+
+bool ComputeFileSha256Hex(const std::wstring& path, std::string& outHexLower) {
+    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        outHexLower.clear();
+        return false;
+    }
+    bool ok = ComputeFileHandleSha256Hex(hFile, outHexLower);
     CloseHandle(hFile);
     return ok;
+}
+
+bool VerifyFileHandleSha256(HANDLE hFile, const std::wstring& label, const char* expectedHexLower) {
+    if (!expectedHexLower || strlen(expectedHexLower) != 64) {
+        return false;
+    }
+    std::string actual;
+    if (!ComputeFileHandleSha256Hex(hFile, actual)) {
+        Wh_Log(L"[Verify] Failed to compute SHA-256 for '%s'", label.c_str());
+        return false;
+    }
+    if (_stricmp(actual.c_str(), expectedHexLower) != 0) {
+        Wh_Log(L"[Verify] SHA-256 mismatch for '%s': expected=%s actual=%s",
+               label.c_str(),
+               Utf8ToWide(expectedHexLower).c_str(),
+               Utf8ToWide(actual.c_str()).c_str());
+        return false;
+    }
+    return true;
 }
 
 bool VerifyFileSha256(const std::wstring& path, const char* expectedHexLower) {
@@ -918,6 +951,13 @@ constexpr char kOpenCcSTPhrasesSha256[] =
 constexpr char kOpenCcSTCharactersSha256[] =
     "12db6e837e7c68a3055360aa7cb49e80e23e0ea4704fdce78a7ccda3730b4016";
 constexpr wchar_t kRimeIceCommitValueName[] = L"rimeIceCommit";
+
+std::wstring GetRimeIceCommitValueName(const std::wstring& userSid) {
+    if (userSid.empty()) {
+        return kRimeIceCommitValueName;
+    }
+    return std::wstring(kRimeIceCommitValueName) + L"_" + userSid;
+}
 
 bool IsHexChar(char ch) {
     return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
@@ -1292,7 +1332,7 @@ bool EnsureRuntimeBootstrapped(const BridgeSettings& cfg, bool& didBootstrap) {
                     L10n(L"Unable to write to directory: ", L"无法写入目录：") + cfg.userDataDir);
                 ok = false;
             } else {
-                Wh_SetStringValue(kRimeIceCommitValueName, kPinnedRimeIceCommit);
+                Wh_SetStringValue(GetRimeIceCommitValueName(cfg.userSid).c_str(), kPinnedRimeIceCommit);
                 // Download pinned OpenCC s2t dictionaries for Simplified/Traditional sync
                 std::wstring openccDir = cfg.userDataDir + L"\\opencc";
                 CreateDirectoryRecursive(openccDir);
@@ -1430,7 +1470,14 @@ bool InitRimeEngineLocked(const BridgeSettings& cfg, bool fullDeploy) {
     CreateDirectoryRecursive(cfg.userDataDir);
 
     if (!g_hRimeDll) {
-        if (!VerifyFileSha256(dllPath, kLibrimeDllSha256)) {
+        // Hold a read-only shared handle across hash verification and LoadLibraryW to prevent TOCTOU.
+        HANDLE hDllFile = CreateFileW(dllPath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hDllFile == INVALID_HANDLE_VALUE ||
+            !VerifyFileHandleSha256(hDllFile, dllPath, kLibrimeDllSha256)) {
+            if (hDllFile != INVALID_HANDLE_VALUE) {
+                CloseHandle(hDllFile);
+            }
             Wh_Log(L"[Rime] Refusing to load unverified rime.dll: '%s'", dllPath.c_str());
             ShowErrorToast(
                 L10n(L"ms-pinyin-rime Startup Failed", L"ms-pinyin-rime 启动失败"),
@@ -1439,14 +1486,16 @@ bool InitRimeEngineLocked(const BridgeSettings& cfg, bool fullDeploy) {
         }
         SetDllDirectoryW(binDir.c_str());
         g_hRimeDll = LoadLibraryW(dllPath.c_str());
+        DWORD loadErr = GetLastError();
+        SetDllDirectoryW(nullptr);
+        CloseHandle(hDllFile);
         if (!g_hRimeDll) {
-            DWORD err = GetLastError();
             Wh_Log(L"[Rime] LoadLibraryW failed (%s): '%s' err=%lu",
-                   kArchDir, dllPath.c_str(), err);
+                   kArchDir, dllPath.c_str(), loadErr);
             ShowErrorToast(
                 L10n(L"ms-pinyin-rime Startup Failed", L"ms-pinyin-rime 启动失败"),
                 L10n(L"Failed to load rime.dll (err=", L"无法加载 rime.dll (err=") +
-                    std::to_wstring(err) + L"), dir: " + binDir);
+                    std::to_wstring(loadErr) + L"), dir: " + binDir);
             return false;
         }
         using RimeGetApi_t = RimeApi* (*)();
@@ -1966,6 +2015,8 @@ bool ReadExactOverlapped(HANDLE hPipe, void* dst, DWORD len, HANDLE hIoEvent) {
                 DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
                 if (wr != WAIT_OBJECT_0) {
                     CancelIoEx(hPipe, &ov);
+                    DWORD cancelled = 0;
+                    GetOverlappedResult(hPipe, &ov, &cancelled, TRUE);
                     return false;
                 }
                 if (!GetOverlappedResult(hPipe, &ov, &got, FALSE)) {
@@ -2002,6 +2053,8 @@ bool WriteExactOverlapped(HANDLE hPipe, const void* src, DWORD len, HANDLE hIoEv
                 DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
                 if (wr != WAIT_OBJECT_0) {
                     CancelIoEx(hPipe, &ov);
+                    DWORD cancelled = 0;
+                    GetOverlappedResult(hPipe, &ov, &cancelled, TRUE);
                     return false;
                 }
                 if (!GetOverlappedResult(hPipe, &ov, &written, FALSE)) {
@@ -2072,8 +2125,9 @@ DWORD WINAPI CheckRimeIceUpdateThreadProc(LPVOID /*param*/) {
         return 0;
     }
 
+    std::wstring commitKey = GetRimeIceCommitValueName(cfg.userSid);
     wchar_t savedBuf[64] = {};
-    Wh_GetStringValue(kRimeIceCommitValueName, savedBuf, ARRAYSIZE(savedBuf));
+    Wh_GetStringValue(commitKey.c_str(), savedBuf, ARRAYSIZE(savedBuf));
     if (_wcsicmp(savedBuf, latestSha.c_str()) == 0) {
         Wh_Log(L"[Update] rime-ice already up to date (%.*s)", 7, latestSha.c_str());
         return 0;
@@ -2135,7 +2189,7 @@ DWORD WINAPI CheckRimeIceUpdateThreadProc(LPVOID /*param*/) {
             bool sessOk = RecreateSessionLocked(g_settings);
             uint64_t errAfter = GetFileSizeU64(errorLogPath);
             if (sessOk && !g_deployFailed.load(std::memory_order_acquire) && errAfter <= errBefore) {
-                Wh_SetStringValue(kRimeIceCommitValueName, latestSha.c_str());
+                Wh_SetStringValue(commitKey.c_str(), latestSha.c_str());
                 Wh_Log(L"[Update] rime-ice dictionaries/configs updated and deployed cleanly to %.*s",
                        7, latestSha.c_str());
             } else {
@@ -2227,31 +2281,43 @@ DWORD WINAPI PipeServerThreadProc(LPVOID /*param*/) {
                     connected = GetOverlappedResult(hPipe, &ov, &dummy, FALSE);
                 } else if (wr == WAIT_OBJECT_0 + 2) {
                     CancelIoEx(hPipe, &ov);
+                    DWORD cancelled = 0;
+                    GetOverlappedResult(hPipe, &ov, &cancelled, TRUE);
+                    DisconnectNamedPipe(hPipe);
                     HandlePendingReinit();
                     continue;
                 } else {
                     CancelIoEx(hPipe, &ov);
+                    DWORD cancelled = 0;
+                    GetOverlappedResult(hPipe, &ov, &cancelled, TRUE);
                     break;
                 }
+            } else {
+                // e.g. ERROR_NO_DATA when a client connected and timed out during startup/reinit.
+                Wh_Log(L"[Bridge] ConnectNamedPipe err=%lu, resetting pipe instance", err);
             }
         }
 
-        if (connected) {
-            Wh_Log(L"[Bridge] Client connected");
-            while (!g_stopRequested.load(std::memory_order_acquire)) {
-                HandlePendingReinit();
-                BridgeRequest req{};
-                if (!ReadExactOverlapped(hPipe, &req, sizeof(req), hIoEvent)) {
-                    break;
-                }
-                std::vector<uint8_t> resp = HandleBridgeRequest(req);
-                if (!WriteExactOverlapped(hPipe, resp.data(), static_cast<DWORD>(resp.size()), hIoEvent)) {
-                    break;
-                }
-            }
-            Wh_Log(L"[Bridge] Client disconnected");
+        if (!connected) {
             DisconnectNamedPipe(hPipe);
+            WaitForSingleObject(g_stopEvent, 50);
+            continue;
         }
+
+        Wh_Log(L"[Bridge] Client connected");
+        while (!g_stopRequested.load(std::memory_order_acquire)) {
+            HandlePendingReinit();
+            BridgeRequest req{};
+            if (!ReadExactOverlapped(hPipe, &req, sizeof(req), hIoEvent)) {
+                break;
+            }
+            std::vector<uint8_t> resp = HandleBridgeRequest(req);
+            if (!WriteExactOverlapped(hPipe, resp.data(), static_cast<DWORD>(resp.size()), hIoEvent)) {
+                break;
+            }
+        }
+        Wh_Log(L"[Bridge] Client disconnected");
+        DisconnectNamedPipe(hPipe);
     }
 
     CloseHandle(hPipe);
