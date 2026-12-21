@@ -99,8 +99,8 @@ foreach ($inc in @($frontendParts.Includes + $bridgeParts.Includes)) {
 $mergedHeader = @'
 // ==WindhawkMod==
 // @id              ms-pinyin-rime
-// @name:zh-CN      微软拼音 Rime 引擎替换
-// @name            Microsoft Pinyin Rime Engine
+// @name:zh-CN      微软拼音替换 Rime & 雾凇词库引擎
+// @name            Rime & rime-ice Engine in Microsoft Pinyin
 // @description:zh-CN 接管 Win11 微软拼音原生外壳与候选窗，在独立隔离进程中运行 librime（默认自动配置雾凇词库 rime-ice），完全复用微软拼音原生设置与状态
 // @description     Replace the Windows 11 Microsoft Pinyin engine with librime (rime-ice by default) while keeping the native UI, candidate window, and settings
 // @version         0.1.0
@@ -114,7 +114,7 @@ $mergedHeader = @'
 
 // ==WindhawkModReadme==
 /*
-# 微软拼音 Rime 引擎替换 (`ms-pinyin-rime`)
+# 微软拼音替换 Rime & 雾凇词库引擎 (`ms-pinyin-rime`)
 
 在不替换 Windows 11 微软拼音原生外观与候选窗的前提下，将底层拼音引擎无缝替换为 **librime（默认雾凇词库 `rime-ice`）**。
 
@@ -136,7 +136,7 @@ $mergedHeader = @'
 
 ---
 
-# Microsoft Pinyin Rime Engine (`ms-pinyin-rime`)
+# Rime & rime-ice Engine in Microsoft Pinyin (`ms-pinyin-rime`)
 
 Seamlessly replaces the underlying pinyin engine of Windows 11 Microsoft Pinyin with **librime** (using **rime-ice** by default) while keeping the native Windows 11 IME shell, candidate window, and system settings intact.
 
