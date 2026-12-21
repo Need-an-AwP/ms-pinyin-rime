@@ -44,6 +44,7 @@
 #include <windhawk_utils.h>
 
 #include <windows.h>
+#include <winstring.h>
 
 #include <atomic>
 #include <cstdint>
@@ -52,36 +53,22 @@
 #include <string>
 #include <vector>
 
-namespace {
+// ==SharedIpcProtocol==
+namespace SharedIpc {
 
-#ifdef _WIN64
-#define IME_THISCALL __cdecl
-#define THIS_DECL void* pThis
-#define THIS_DECL_COMMA void* pThis,
-#define THIS_PASS pThis
-#define THIS_PASS_COMMA pThis,
-#else
-#define IME_THISCALL __fastcall
-#define THIS_DECL void* pThis, void*
-#define THIS_DECL_COMMA void* pThis, void*,
-#define THIS_PASS pThis, nullptr
-#define THIS_PASS_COMMA pThis, nullptr,
-#endif
+inline std::wstring GetBridgePipeName() {
+    DWORD sessionId = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
+    return L"\\\\.\\pipe\\ms-pinyin-rime-s" + std::to_wstring(sessionId);
+}
 
-// =============================================================================
-// Shared IPC Binary Protocol (exact match with ms-pinyin-rime-bridge.wh.cpp)
-// =============================================================================
-
-constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\ms-pinyin-rime";
 constexpr uint32_t kProtoMagic = 0x52494D45;  // 'RIME'
 constexpr uint32_t kProtoVersion = 1;
 
 enum class ReqOp : uint32_t {
-    Ping = 1,
     Key = 2,
     Select = 3,
     Clear = 4,
-    Deploy = 5,
     SetPageSize = 6,
     Highlight = 7,
     LoadMore = 8,
@@ -99,7 +86,6 @@ enum OptionBits : uint32_t {
 enum RespFlags : uint32_t {
     kRespHandled = 1u << 0,
     kRespComposing = 1u << 1,
-    kRespAscii = 1u << 2,
     kRespLastPage = 1u << 3,
     kRespReady = 1u << 4,
 };
@@ -133,6 +119,27 @@ struct BridgeCandHeader {
 };
 #pragma pack(pop)
 
+}  // namespace SharedIpc
+// ==/SharedIpcProtocol==
+
+namespace {
+
+using namespace SharedIpc;
+
+#ifdef _WIN64
+#define IME_THISCALL __cdecl
+#define THIS_DECL void* pThis
+#define THIS_DECL_COMMA void* pThis,
+#define THIS_PASS pThis
+#define THIS_PASS_COMMA pThis,
+#else
+#define IME_THISCALL __fastcall
+#define THIS_DECL void* pThis, void*
+#define THIS_DECL_COMMA void* pThis, void*,
+#define THIS_PASS pThis, nullptr
+#define THIS_PASS_COMMA pThis, nullptr,
+#endif
+
 struct ParsedCandidate {
     std::wstring text;
     std::wstring comment;
@@ -142,7 +149,6 @@ struct ParsedResponse {
     bool valid = false;
     bool handled = false;
     bool isComposing = false;
-    bool isAscii = false;
     bool isLastPage = false;
     bool isReady = false;
     int32_t pageNo = 0;
@@ -255,27 +261,6 @@ const wchar_t* GetFileNamePart(const wchar_t* path) {
     return sep ? (sep + 1) : path;
 }
 
-using WindowsGetStringRawBuffer_t = PCWSTR(WINAPI*)(void* hstring, UINT32* length);
-using WindowsDeleteString_t = HRESULT(WINAPI*)(void* hstring);
-WindowsGetStringRawBuffer_t pWindowsGetStringRawBuffer = nullptr;
-WindowsDeleteString_t pWindowsDeleteString = nullptr;
-
-void EnsureWinRtStringApis() {
-    if (pWindowsGetStringRawBuffer && pWindowsDeleteString) {
-        return;
-    }
-    HMODULE hCombase = GetModuleHandleW(L"combase.dll");
-    if (!hCombase) {
-        hCombase = LoadLibraryW(L"combase.dll");
-    }
-    if (hCombase) {
-        pWindowsGetStringRawBuffer = reinterpret_cast<WindowsGetStringRawBuffer_t>(
-            GetProcAddress(hCombase, "WindowsGetStringRawBuffer"));
-        pWindowsDeleteString = reinterpret_cast<WindowsDeleteString_t>(
-            GetProcAddress(hCombase, "WindowsDeleteString"));
-    }
-}
-
 inline ULONG ComRelease(void* pObj) {
     if (!pObj) {
         return 0;
@@ -334,19 +319,14 @@ CoreKeyInfo ReadCoreTextKeyEventArgs(void* pKeyEventArgs) {
             reinterpret_cast<GetU32_t>(keyVtbl[7])(pKey, &info.deviceFlag);
         }
         if (keyVtbl[9]) {
-            EnsureWinRtStringApis();
             void* hstr = nullptr;
             if (SUCCEEDED(reinterpret_cast<GetHstr_t>(keyVtbl[9])(pKey, &hstr)) && hstr) {
-                if (pWindowsGetStringRawBuffer) {
-                    UINT32 len = 0;
-                    PCWSTR raw = pWindowsGetStringRawBuffer(hstr, &len);
-                    if (raw && len > 0) {
-                        info.unicode.assign(raw, len);
-                    }
+                UINT32 len = 0;
+                PCWSTR raw = WindowsGetStringRawBuffer(reinterpret_cast<HSTRING>(hstr), &len);
+                if (raw && len > 0) {
+                    info.unicode.assign(raw, len);
                 }
-                if (pWindowsDeleteString) {
-                    pWindowsDeleteString(hstr);
-                }
+                WindowsDeleteString(reinterpret_cast<HSTRING>(hstr));
             }
         }
     }
@@ -414,6 +394,72 @@ void ClosePipeLocked(bool withBackoff) {
     }
 }
 
+bool GetProcessUserSidBytes(HANDLE hProcess, std::vector<uint8_t>& outBuf) {
+    outBuf.clear();
+    HANDLE hToken = nullptr;
+    if (!OpenProcessToken(hProcess, TOKEN_QUERY, &hToken)) {
+        return false;
+    }
+    DWORD needed = 0;
+    GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
+    if (needed == 0) {
+        CloseHandle(hToken);
+        return false;
+    }
+    outBuf.resize(needed);
+    BOOL ok = GetTokenInformation(hToken, TokenUser, outBuf.data(), needed, &needed);
+    CloseHandle(hToken);
+    if (!ok) {
+        outBuf.clear();
+        return false;
+    }
+    return true;
+}
+
+bool VerifyPipeServerIdentity(HANDLE hPipe) {
+    using GetNamedPipeServerProcessId_t = BOOL(WINAPI*)(HANDLE, PULONG);
+    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    auto pGetNamedPipeServerProcessId =
+        hKernel32 ? reinterpret_cast<GetNamedPipeServerProcessId_t>(
+                        GetProcAddress(hKernel32, "GetNamedPipeServerProcessId"))
+                  : nullptr;
+    if (!pGetNamedPipeServerProcessId) {
+        return false;
+    }
+
+    ULONG serverPid = 0;
+    if (!pGetNamedPipeServerProcessId(hPipe, &serverPid) || serverPid == 0) {
+        return false;
+    }
+
+    DWORD mySession = 0;
+    DWORD serverSession = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &mySession) ||
+        !ProcessIdToSessionId(serverPid, &serverSession) ||
+        mySession != serverSession) {
+        return false;
+    }
+
+    HANDLE hServerProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, serverPid);
+    if (!hServerProc) {
+        return false;
+    }
+
+    std::vector<uint8_t> myUserBuf;
+    std::vector<uint8_t> serverUserBuf;
+    bool ok = GetProcessUserSidBytes(GetCurrentProcess(), myUserBuf) &&
+              GetProcessUserSidBytes(hServerProc, serverUserBuf);
+    CloseHandle(hServerProc);
+
+    if (!ok) {
+        return false;
+    }
+
+    const auto* myUser = reinterpret_cast<const TOKEN_USER*>(myUserBuf.data());
+    const auto* serverUser = reinterpret_cast<const TOKEN_USER*>(serverUserBuf.data());
+    return EqualSid(myUser->User.Sid, serverUser->User.Sid) != FALSE;
+}
+
 bool EnsurePipeConnectedLocked() {
     if (g_hPipe != INVALID_HANDLE_VALUE) {
         return true;
@@ -430,13 +476,14 @@ bool EnsurePipeConnectedLocked() {
         }
     }
 
+    std::wstring pipeName = GetBridgePipeName();
     HANDLE h = CreateFileW(
-        kPipeName,
+        pipeName.c_str(),
         GENERIC_READ | GENERIC_WRITE,
         0,
         nullptr,
         OPEN_EXISTING,
-        FILE_FLAG_OVERLAPPED,
+        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
         nullptr);
 
     if (h == INVALID_HANDLE_VALUE) {
@@ -448,12 +495,19 @@ bool EnsurePipeConnectedLocked() {
         return false;
     }
 
+    if (!VerifyPipeServerIdentity(h)) {
+        Wh_Log(L"[Pipe] Server identity verification failed, rejecting pipe");
+        CloseHandle(h);
+        g_reconnectAfterTick = now + 1000;
+        return false;
+    }
+
     g_hPipe = h;
     g_syncedPageSize.store(0, std::memory_order_release);
     g_syncedTraditional.store(-1, std::memory_order_release);
     g_syncedAsciiPunct.store(-1, std::memory_order_release);
     g_syncedFullShape.store(-1, std::memory_order_release);
-    Wh_Log(L"[Pipe] Connected to %s", kPipeName);
+    Wh_Log(L"[Pipe] Connected to %s", pipeName.c_str());
     return true;
 }
 
@@ -555,7 +609,6 @@ bool ParseResponseBuffer(const std::vector<uint8_t>& buf, ParsedResponse& out) {
     out.valid = true;
     out.handled = (hdr.flags & kRespHandled) != 0;
     out.isComposing = (hdr.flags & kRespComposing) != 0;
-    out.isAscii = (hdr.flags & kRespAscii) != 0;
     out.isLastPage = (hdr.flags & kRespLastPage) != 0;
     out.isReady = (hdr.flags & kRespReady) != 0;
     out.pageNo = hdr.pageNo;
@@ -590,6 +643,11 @@ bool ParseResponseBuffer(const std::vector<uint8_t>& buf, ParsedResponse& out) {
         caretUtf16 = static_cast<int32_t>(out.preedit.size());
     }
     out.caretPos = caretUtf16;
+
+    const size_t maxCands = (buf.size() - pos) / sizeof(BridgeCandHeader);
+    if (hdr.candCount > maxCands) {
+        return false;
+    }
 
     out.candidates.clear();
     out.candidates.reserve(hdr.candCount);
@@ -649,7 +707,7 @@ bool SendBridgeRequest(ReqOp op, uint32_t arg1, uint32_t arg2, uint32_t arg3, Pa
 }
 
 // =============================================================================
-// InputService.dll Function Pointers (verified in ms-pinyin-rime-probe)
+// InputService.dll Function Pointers
 // =============================================================================
 
 using CandItem_Create_t = HRESULT(__cdecl*)(void** ppItem);
@@ -1098,8 +1156,7 @@ void UpdatePreeditViaEditBuffer(void* pEditBuf, const wchar_t* preedit, int32_t 
                 using Comp_SetCaret_t = HRESULT(WINAPI*)(void*, uint64_t);
                 uint64_t packedCaret = static_cast<uint64_t>(static_cast<uint32_t>(clamped));
                 HRESULT hrCaret = reinterpret_cast<Comp_SetCaret_t>(compVtbl[14])(pCoreComp, packedCaret);
-                if (FAILED(hrCaret) || clamped != preeditLen ||
-                    g_settings.logVerbose.load(std::memory_order_relaxed)) {
+                if (g_settings.logVerbose.load(std::memory_order_relaxed)) {
                     Wh_Log(L"[Caret] preedit='%s' len=%d caret=%d changed=%d hr=0x%08lX",
                            preedit ? preedit : L"", preeditLen, clamped,
                            textChanged ? 1 : 0, static_cast<unsigned long>(hrCaret));
@@ -1130,7 +1187,7 @@ void ShowRimeCandidates(const ParsedResponse& resp);
 void HideRimeCandidates();
 void ApplyRimeResponse(const ParsedResponse& resp);
 
-// Minimal static ICandidateUIHandler2 COM stub (verified in probe)
+// Minimal static ICandidateUIHandler2 COM stub
 struct DummyCandidateUIHandler2 {
     void** vtbl;
 };
@@ -1482,6 +1539,24 @@ uint32_t MapVkToKeysym(const CoreKeyInfo& key, bool shiftDown) {
 // Hooks
 // =============================================================================
 
+bool CanDeliverRimeOutput() {
+#ifdef _WIN64
+    return g_activeEditBufferClient.load(std::memory_order_acquire) != nullptr &&
+           g_activeCandidateClient.load(std::memory_order_acquire) != nullptr &&
+           EditBuf_StartComposition_Original != nullptr &&
+           EditBuf_UpdateText_Original != nullptr &&
+           EditBuf_CompleteComposition_Original != nullptr &&
+           CandClient_SubmitCandidateList_Original != nullptr &&
+           CandClient_Hide_Original != nullptr &&
+           CandList_Create != nullptr &&
+           CandItem_Create != nullptr &&
+           CandItem_SetDisplayString != nullptr &&
+           CandList_AddItem != nullptr;
+#else
+    return false;
+#endif
+}
+
 HRESULT IME_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* pKeyEventArgs) {
     if (!g_settings.enabled.load(std::memory_order_relaxed)) {
         return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
@@ -1536,6 +1611,10 @@ HRESULT IME_THISCALL Host_OnKeyDown_Hook(THIS_DECL_COMMA void* pContext, void* p
     if (composing && !ctrlDown && !altDown && !shiftDown &&
         g_lastSubmittedCandCount.load(std::memory_order_acquire) > 0) {
         useDirectAction = TryResolveNativeComposingAction(keysym, directOp, directArg1);
+    }
+
+    if (!composing && !CanDeliverRimeOutput()) {
+        return Host_OnKeyDown_Original(THIS_PASS_COMMA pContext, pKeyEventArgs);
     }
 
     uint32_t mask = 0;
@@ -1758,7 +1837,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &Host_OnKeyDown_Original,
             Host_OnKeyDown_Hook,
-            true,
+            false,
         },
         {
             {
@@ -1766,7 +1845,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &Host_OnKeyUp_Original,
             Host_OnKeyUp_Hook,
-            true,
+            false,
         },
         {
             {
@@ -1774,7 +1853,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &Host_OnFocusRemoved_Original,
             Host_OnFocusRemoved_Hook,
-            true,
+            false,
         },
         {
             {
@@ -1782,7 +1861,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &EditBuf_SetEditBuffer_Original,
             EditBuf_SetEditBuffer_Hook,
-            true,
+            false,
         },
         {
             {
@@ -1790,7 +1869,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &EditBuf_RefreshComposition_Original,
             EditBuf_RefreshComposition_Hook,
-            true,
+            false,
         },
         {
             {
@@ -1798,7 +1877,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &EditBuf_StartComposition_Original,
             static_cast<EditBuf_StartComposition_t>(nullptr),
-            true,
+            false,
         },
         {
             {
@@ -1806,7 +1885,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &EditBuf_CompleteComposition_Original,
             static_cast<EditBuf_CompleteComposition_t>(nullptr),
-            true,
+            false,
         },
         {
             {
@@ -1814,7 +1893,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &EditBuf_UpdateText_Original,
             static_cast<EditBuf_UpdateText_t>(nullptr),
-            true,
+            false,
         },
         {
             {
@@ -1822,7 +1901,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &CandClient_Initialize_Original,
             CandClient_Initialize_Hook,
-            true,
+            false,
         },
         {
             {
@@ -1830,7 +1909,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &CandClient_Uninitialize_Original,
             CandClient_Uninitialize_Hook,
-            true,
+            false,
         },
         {
             {
@@ -1838,7 +1917,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &CandClient_SubmitCandidateList_Original,
             CandClient_SubmitCandidateList_Hook,
-            true,
+            false,
         },
         {
             {
@@ -1846,7 +1925,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &CandClient_Hide_Original,
             CandClient_Hide_Hook,
-            true,
+            false,
         },
         {
             {
@@ -1854,7 +1933,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &CandClient_HideAll_Original,
             CandClient_HideAll_Hook,
-            true,
+            false,
         },
         {
             {
@@ -1863,7 +1942,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &CandList_Create,
             static_cast<CandList_Create_t>(nullptr),
-            true,
+            false,
         },
         {
             {
@@ -1880,7 +1959,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &CandItem_Create,
             static_cast<CandItem_Create_t>(nullptr),
-            true,
+            false,
         },
         {
             {
@@ -1888,7 +1967,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &CandItem_SetDisplayString,
             static_cast<CandItem_SetDisplayString_t>(nullptr),
-            true,
+            false,
         },
         {
             {
@@ -1896,7 +1975,7 @@ bool SetupInputServiceHooks(HMODULE hInputService) {
             },
             &CandList_AddItem,
             static_cast<CandList_AddItem_t>(nullptr),
-            true,
+            false,
         },
         {
             {
@@ -2104,9 +2183,11 @@ HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dw
 }  // namespace
 
 BOOL Wh_ModInit() {
+#ifndef _WIN64
+    return FALSE;
+#else
     Wh_Log(L"Init ms-pinyin-rime frontend in ctfmon.exe (PID=%lu)", GetCurrentProcessId());
     LoadSettings();
-    EnsureWinRtStringApis();
 
     if (HMODULE hInputService = GetModuleHandleW(L"InputService.dll")) {
         SetupInputServiceHooks(hInputService);
@@ -2117,19 +2198,49 @@ BOOL Wh_ModInit() {
         }
         if (FARPROC pLoadLibraryExW =
                 hKernelBase ? GetProcAddress(hKernelBase, "LoadLibraryExW") : nullptr) {
-            Wh_SetFunctionHook(
-                reinterpret_cast<void*>(pLoadLibraryExW),
-                reinterpret_cast<void*>(LoadLibraryExW_Hook),
-                reinterpret_cast<void**>(&LoadLibraryExW_Original));
+            WindhawkUtils::SetFunctionHook(
+                reinterpret_cast<LoadLibraryExW_t>(pLoadLibraryExW),
+                LoadLibraryExW_Hook,
+                &LoadLibraryExW_Original);
             Wh_Log(L"[Loader] Waiting for InputService.dll via LoadLibraryExW");
         }
     }
 
     return TRUE;
+#endif
 }
 
 void Wh_ModSettingsChanged() {
     LoadSettings();
+}
+
+void Wh_ModBeforeUninit() {
+#ifdef _WIN64
+    g_settings.enabled.store(false, std::memory_order_release);
+    bool wasComposing = g_isComposing.exchange(false, std::memory_order_acq_rel);
+
+    void* pEditBuf = g_activeEditBufferClient.exchange(nullptr, std::memory_order_acq_rel);
+    if (wasComposing && pEditBuf) {
+        CancelCompositionViaEditBuffer(pEditBuf);
+    }
+
+    void* pCandClient = g_activeCandidateClient.exchange(nullptr, std::memory_order_acq_rel);
+    if (pCandClient) {
+        g_lastSubmittedCandCount.store(0, std::memory_order_release);
+        g_lastHighlightedIndex.store(-1, std::memory_order_release);
+        g_lastCandListExhausted.store(true, std::memory_order_release);
+        if (CandClient_HideAll_Original) {
+            CandClient_HideAll_Original(pCandClient);
+        } else if (CandClient_Hide_Original) {
+            CandClient_Hide_Original(pCandClient, 0);
+        }
+    }
+
+    if (wasComposing) {
+        ParsedResponse resp;
+        SendBridgeRequest(ReqOp::Clear, 0, 0, 0, resp);
+    }
+#endif
 }
 
 void Wh_ModUninit() {
